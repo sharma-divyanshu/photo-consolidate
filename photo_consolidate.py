@@ -472,6 +472,14 @@ def is_device_src(src: str) -> bool:
     return src.startswith("device:")
 
 
+def bytes_path(src: str, dest, output_root: str) -> str:
+    """Where a row's bytes can be read.  A device row's only copy is the one
+    in the library; every other row is read from its source, as always."""
+    if is_device_src(src) and dest:
+        return os.path.join(output_root, dest.replace("/", os.sep))
+    return src
+
+
 def sha256_file(path: str, tick=None) -> str:
     h = hashlib.sha256()
     with open(lp(path), "rb") as fh:
@@ -1685,8 +1693,10 @@ def extract_metadata(mf: Manifest, args):
     mf.db.execute("DELETE FROM errors WHERE phase IN "
                   "('metadata','partial-hash','sha256','payload-hash')")
     rows = mf.db.execute(
-        "SELECT id,src,ext,kind,size,mtime FROM files "
+        "SELECT id,src,dest,ext,kind,size,mtime FROM files "
         f"WHERE meta_done=0 AND {LIVE_MEDIA} ORDER BY id").fetchall()
+    rows = [dict(r, src=bytes_path(r["src"], r["dest"], args.output))
+            for r in rows]
     if not rows:
         log("[plan] metadata: nothing new to read")
         return
@@ -1762,14 +1772,15 @@ def compute_hashes(mf: Manifest, args):
         log("[plan] tier-1: every file has a unique size, no byte-hashing needed")
         return
     rows = mf.db.execute(
-        f"SELECT id,src,size FROM files WHERE {LIVE_MEDIA} "
+        f"SELECT id,src,dest,size FROM files WHERE {LIVE_MEDIA} "
         f"AND partial IS NULL AND size IN ({shared_q})").fetchall()
     log(f"[plan] tier-1: {n_shared:,} shared sizes cover "
         f"{len(rows):,} of {total_files:,} files - only these get read")
 
     def work(r):
         try:
-            return r["id"], partial_hash_file(r["src"], r["size"]), None
+            return r["id"], partial_hash_file(
+                bytes_path(r["src"], r["dest"], args.output), r["size"]), None
         except Exception as e:
             return r["id"], None, f"{type(e).__name__}: {e}"
 
@@ -1785,7 +1796,7 @@ def compute_hashes(mf: Manifest, args):
 
     # only files whose partial fingerprint collides need a full read
     cand = mf.db.execute(
-        f"SELECT id,src,size FROM files WHERE {LIVE_MEDIA} AND sha256 IS NULL "
+        f"SELECT id,src,dest,size FROM files WHERE {LIVE_MEDIA} AND sha256 IS NULL "
         "AND partial IS NOT NULL AND partial IN ("
         f"SELECT partial FROM files WHERE {LIVE_MEDIA} AND partial IS NOT NULL "
         "GROUP BY partial HAVING COUNT(*) > 1)").fetchall()
@@ -1793,7 +1804,8 @@ def compute_hashes(mf: Manifest, args):
 
     def full(r, tick):
         try:
-            return r["id"], sha256_file(r["src"], tick), None
+            return r["id"], sha256_file(
+                bytes_path(r["src"], r["dest"], args.output), tick), None
         except Exception as e:
             return r["id"], None, f"{type(e).__name__}: {e}"
 
@@ -1812,13 +1824,13 @@ def compute_hashes(mf: Manifest, args):
 def compute_payload_hashes(mf: Manifest, args):
     """Tier-2: metadata-stripped re-saves, pruned by the dimension+length key."""
     rows = mf.db.execute(
-        f"SELECT id,src,ext FROM files WHERE kind='picture' AND {LIVE_MEDIA} "
+        f"SELECT id,src,dest,ext FROM files WHERE kind='picture' AND {LIVE_MEDIA} "
         "AND payload IS NULL AND pkey IS NOT NULL AND pkey IN ("
         f"SELECT pkey FROM files WHERE {LIVE_MEDIA} AND pkey IS NOT NULL "
         "GROUP BY pkey HAVING COUNT(*) > 1)").fetchall()
     if args.deep_pixel:
         extra = mf.db.execute(
-            f"SELECT id,src,ext FROM files WHERE kind='picture' AND {LIVE_MEDIA} "
+            f"SELECT id,src,dest,ext FROM files WHERE kind='picture' AND {LIVE_MEDIA} "
             "AND payload IS NULL AND pkey IS NULL AND width IS NOT NULL").fetchall()
         rows = list(rows) + list(extra)
     if not rows:
@@ -1828,7 +1840,9 @@ def compute_payload_hashes(mf: Manifest, args):
 
     def work(r):
         try:
-            return r["id"], payload_hash_file(r["src"], r["ext"], args.deep_pixel), None
+            return r["id"], payload_hash_file(
+                bytes_path(r["src"], r["dest"], args.output), r["ext"],
+                args.deep_pixel), None
         except Exception as e:
             return r["id"], None, f"{type(e).__name__}: {e}"
 
@@ -1997,7 +2011,7 @@ def match_names(mf: Manifest, args, uf: UnionFind):
 
     rows = {}
     for r in mf.db.execute(
-            "SELECT id,src,name,ext,width,height,ts,ts_source,dhash,phash "
+            "SELECT id,src,dest,name,ext,width,height,ts,ts_source,dhash,phash "
             f"FROM files WHERE kind='picture' AND {LIVE_MEDIA}"):
         if r["ext"] in PLAIN_PICTURE_EXTS:
             rows[r["id"]] = r
@@ -2019,11 +2033,12 @@ def match_names(mf: Manifest, args, uf: UnionFind):
     todo = [rows[i] for i in sorted(wanted) if rows[i]["dhash"] is None]
     log(f"[plan] tier-3: {len(wanted):,} same-named pictures to compare, "
         f"{len(todo):,} to fingerprint")
-    by_src = {r["src"]: r["id"] for r in todo}
+    by_src = {bytes_path(r["src"], r["dest"], args.output): r["id"]
+              for r in todo}
     fresh = {}
     done = 0
     for path, dh, ph, _w, _h, err in pmap(
-            _hash_one, [r["src"] for r in todo], args.workers, "look-alikes"):
+            _hash_one, list(by_src), args.workers, "look-alikes"):
         # '-' records "tried and could not", so an undecodable file is not
         # decoded again on every plan.
         fresh[by_src[path]] = (dh or "-", ph or "-")
@@ -2782,8 +2797,27 @@ def phase_audit(mf: Manifest, args, check_disk=True):
                 continue
             if r["action"] != "sidecar" and r["size"] and got != r["size"]:
                 wrong_size.append(r)
+        # A file imported straight from a device has no copy in Source to
+        # restore it from.  Clearing its copied flag would only turn it into a
+        # copy that can never run.  Instead it is reported, marked gone, and
+        # struck from the import ledger -- so importing from the device again
+        # does bring it back rather than skipping it as already checked.
+        from_device = [r for r in missing_on_disk + wrong_size
+                       if is_device_src(r["src"])]
+        missing_on_disk = [r for r in missing_on_disk
+                           if not is_device_src(r["src"])]
+        wrong_size = [r for r in wrong_size if not is_device_src(r["src"])]
         add("recorded as copied but absent from the output tree", missing_on_disk)
         add("recorded as copied but wrong size on disk", wrong_size)
+        add("imported from a device and missing from the library - "
+            "import from the device again to restore it", from_device)
+        for r in from_device:
+            # and gives up its name, which the restored copy will want
+            db.execute("UPDATE files SET action='missing',copied=0,verified=0,"
+                       "dest=NULL WHERE id=?", (r["id"],))
+            db.execute("DELETE FROM imported WHERE file_id=?", (r["id"],))
+        if from_device:
+            mf.commit()
         # Clear the copied flag so the next apply restores them.  Detecting that
         # a file is gone and then leaving it gone makes the audit a bystander;
         # the source is read-only, so re-copying is always safe.

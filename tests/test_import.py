@@ -500,3 +500,99 @@ def test_both_targets_then_consolidate_copies_nothing_again(tmp_path):
                           ).fetchone()[0]
     mf.close()
     assert n_err == 0
+
+
+# --------------------------------------------------------------------------
+# Task 5: the rest of the tool lives with rows that have no file in Source
+# --------------------------------------------------------------------------
+import builtins  # noqa: E402
+
+from test_dedup import _picture  # noqa: E402
+
+
+def _library_only(tmp_path, files):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for rel, data in files.items():
+        _write(card / rel, data)
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    return out
+
+
+def test_consolidate_after_library_only_import_has_no_errors(tmp_path):
+    out = _library_only(tmp_path, {"IMG_20210503_101500.jpg": b"lib" * 30,
+                                   "IMG_20210504_101500.jpg": b"two" * 30})
+    before = {r["id"]: (r["copied"], r["dest"]) for r in _rows(out)}
+    src = tmp_path / "src"
+    _write(src / "x" / "other.jpg", b"o" * 90)
+    _write(src / "x" / "same-size.jpg", b"s" * 90)       # shares a size
+    pc.main(["run", "-i", str(src), "-o", str(out), "--apply"])
+    mf = pc.Manifest(str(out))
+    errs = [tuple(r) for r in mf.db.execute(
+        "SELECT phase, path, message FROM errors WHERE phase NOT IN "
+        "('metadata')")]
+    mf.close()
+    assert errs == []
+    after = {r["id"]: (r["copied"], r["dest"]) for r in _rows(out)}
+    assert all(after[k] == v for k, v in before.items())
+
+
+def test_name_match_and_dedup_never_open_a_device_src(tmp_path, monkeypatch):
+    # Same name and same look as the imported picture: tier 3 compares them.
+    card = tmp_path / "card"
+    _picture(card / "IMG_1234.jpg", seed=5)
+    out = tmp_path / "out"
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    src = tmp_path / "src"
+    _picture(src / "a" / "IMG_1234 (1).jpg", seed=5, size=(320, 240))
+
+    real_open = builtins.open
+
+    def guarded(file, *a, **k):
+        if isinstance(file, str) and "device:" in file:
+            raise AssertionError(f"opened a device label: {file}")
+        return real_open(file, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", guarded)
+    pc.main(["run", "-i", str(src), "-o", str(out)])
+    monkeypatch.undo()
+    mf = pc.Manifest(str(out))
+    errs = [tuple(r) for r in mf.db.execute("SELECT phase, path FROM errors")]
+    rows = {r["src"]: dict(r) for r in mf.db.execute("SELECT * FROM files")}
+    mf.close()
+    assert errs == []
+    imported = rows["device:Phone/IMG_1234.jpg"]
+    resave = rows[os.path.join(str(src), "a", "IMG_1234 (1).jpg")]
+    assert imported["dhash"] not in (None, "-"), "it was fingerprinted"
+    assert (resave["action"], resave["dup_of"], resave["dup_tier"]) == \
+        ("dup", imported["id"], 3), "the smaller re-save collapses into it"
+    assert imported["action"] == "copy"
+
+
+def test_audit_reports_but_does_not_repair_a_missing_device_file(tmp_path):
+    out = _library_only(tmp_path, {"IMG_20210503_101500.jpg": b"gone" * 9})
+    os.remove(str(out / "2021" / "05" / "IMG_20210503_101500.jpg"))
+    assert _exit_code(["audit", "-o", str(out)]) == 1
+    with open(str(out / "report_audit.csv"), encoding="utf-8") as fh:
+        report = fh.read()
+    assert "import from the device again" in report
+    (row,) = _rows(out)
+    assert row["action"] == "missing", "no copy job that could never run"
+
+    # ... and that advice works: the next import puts it back.
+    res = _apply(ds.FolderDevice(str(tmp_path / "card"), "Phone"), out)
+    assert res["new"] == 1
+    assert _read(out / "2021" / "05" / "IMG_20210503_101500.jpg") == b"gone" * 9
+    assert _exit_code(["audit", "-o", str(out)]) == 0
+
+
+def test_near_dupes_covers_imported_files(tmp_path):
+    pytest.importorskip("imagehash")
+    card = tmp_path / "card"
+    _picture(card / "IMG_20210503_101500.jpg", seed=9)
+    out = tmp_path / "out"
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert _exit_code(["near-dupes", "-o", str(out)]) == 0
+    mf = pc.Manifest(str(out))
+    n = mf.db.execute("SELECT COUNT(*) FROM nd").fetchone()[0]
+    mf.close()
+    assert n == 1
