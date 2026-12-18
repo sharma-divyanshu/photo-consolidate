@@ -953,3 +953,57 @@ def test_flat_adds_nothing_for_a_photo_already_copied_there(tmp_path):
         existing={"IMG_0001.JPG": b"same" * 9})
     assert code == 0
     assert os.listdir(str(target)) == ["IMG_0001.JPG"]
+
+
+# --------------------------------------------------------------------------
+# Free space: only what is actually new needs room
+# --------------------------------------------------------------------------
+def _fake_disk(monkeypatch, cap, under):
+    """A drive of `cap` bytes whose used space is the pictures under `under`."""
+    real = di.shutil.disk_usage
+
+    def used():
+        n = 0
+        for root, _, files in os.walk(str(under)):
+            n += sum(os.path.getsize(os.path.join(root, f)) for f in files
+                     if f.lower().endswith((".jpg", ".part")))
+        return n
+
+    monkeypatch.setattr(di.shutil, "disk_usage",
+                        lambda p: real(p)._replace(free=max(0, cap - used())))
+    monkeypatch.setattr(di, "FREE_RESERVE", 0)
+
+
+def test_files_already_backed_up_need_no_free_space(tmp_path, monkeypatch):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    for n in "abc":
+        _write(src / "Phone backup" / f"IMG_2021050{ord(n) - 96}_101500.jpg",
+               n.encode() * 3000)
+        _write(card / "DCIM" / f"IMG_2021050{ord(n) - 96}_101500.jpg",
+               n.encode() * 3000)
+    pc.main(["run", "-i", str(src), "-o", str(out), "--apply"])
+    # Room for one file at a time, nowhere near room for all three.
+    _fake_disk(monkeypatch, cap=9000 + 6500, under=out)
+    code = _exit_code(_import_argv(card, out, "--to-library", "--to-source",
+                                   "--apply", src=src))
+    assert code == 0
+    mf = pc.Manifest(str(out))
+    known = mf.db.execute("SELECT COUNT(*) FROM imported WHERE outcome='known'"
+                          ).fetchone()[0]
+    mf.close()
+    assert known == 3
+
+
+def test_import_stops_cleanly_when_the_drive_fills_up(tmp_path, monkeypatch):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for i in (1, 2, 3):
+        _write(card / f"IMG_2021050{i}_101500.jpg", bytes([i]) * 3000)
+    # Each new file needs room for its staged copy and its library copy.
+    _fake_disk(monkeypatch, cap=10000, under=out)
+    res = _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert res["new"] == 2 and res.get("stopped")
+    mf = pc.Manifest(str(out))
+    msgs = [r[0] for r in mf.db.execute(
+        "SELECT message FROM errors WHERE phase='import'")]
+    mf.close()
+    assert len(msgs) == 1 and "free space" in msgs[0]

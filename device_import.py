@@ -81,10 +81,27 @@ def plan_import(mf, device, opts: ImportOptions) -> ImportPlan:
 
 TMP_DIRNAME = ".import_tmp"
 
+# Left free on a drive the import writes to, so filling it to the last byte
+# never takes the manifest (or anything else on that drive) down with it.
+FREE_RESERVE = 512 * 2**20
+
 # Set by Cancel.  The run finishes the file in hand and stops before the next,
 # so nothing is left half-placed: the UI's Cancel is a CTRL_BREAK, which would
 # otherwise end the process wherever it stood.
 STOP = threading.Event()
+
+
+class NoRoom(Exception):
+    """A drive the import writes to is about to fill up."""
+
+
+def _room(opts, where: str, path: str | None, size: int):
+    """Raise NoRoom unless `path`'s drive can take `size` more bytes."""
+    free = _free(path)
+    if free is not None and free < size + FREE_RESERVE:
+        raise NoRoom(f"not enough free space on the {where} drive for the next "
+                     f"file ({free / 2**30:.2f} GiB free) - stopping. Free up "
+                     f"space and import again to carry on from here.")
 
 
 def request_stop(*_):
@@ -527,6 +544,8 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
                 break
             tmp = None
             try:
+                # Staging holds one file at a time, on the library's drive.
+                _room(opts, "library", opts.output_root, f.size)
                 tmp, sha = transfer(device, f, tmp_dir)
                 # What arrived, not what the device claimed: the audit checks
                 # the library copy against this.
@@ -537,13 +556,19 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
                     _ledger(mf, opts, f, sha, "known", known)
                     res["known"] += 1
                 else:
+                    # Only a file that is actually new takes up space.
+                    if opts.to_library:
+                        _room(opts, "library", opts.output_root, got.size)
+                    if opts.to_source:
+                        _room(opts, "Source",
+                              opts.source_subdir or opts.source_root, got.size)
                     fid = place_new(mf, device, opts, got, tmp, sha, run_id, ctx)
                     _ledger(mf, opts, f, sha, "new", fid)
                     res["new"] += 1
                     # A placed file and its row land together: a process ended
                     # after this point leaves nothing in the library untracked.
                     mf.commit()
-            except DeviceUnavailable as e:
+            except (DeviceUnavailable, NoRoom) as e:
                 res["errors"] += 1
                 res["stopped"] = True
                 mf.error(None, "import", f.rel_path, str(e))
@@ -651,19 +676,25 @@ def main(args) -> int:
                f"({plan.bytes_to_check / 2**30:.2f} GiB)")
         result = {"new": 0, "known": 0, "errors": 0}
         free_out = _free(args.output)
-        free_src = _free(opts.source_root) if opts.to_source else None
-        # Every file is written to staging and then into the library, both on
-        # the library's drive, so it needs room for two copies at once.
-        need_out = plan.bytes_to_check * (2 if opts.to_library else 1)
+        free_src = (_free(opts.source_subdir or opts.source_root)
+                    if opts.to_source else None)
         if args.apply and plan.to_check:
+            # How much of the plan is new is only known file by file, as each
+            # is checked, and a file already backed up writes nothing.  So the
+            # run checks room before each file and stops cleanly when a drive
+            # is full; here it only refuses a run that could not place even
+            # the largest one.  A file passes through staging, on the library
+            # drive, on its way into the library: room for two copies there.
+            big = max(f.size for f in plan.to_check)
+            need_out = big * (2 if opts.to_library else 1) + FREE_RESERVE
             if free_out is not None and free_out < need_out:
                 _fail(f"not enough free space on the library drive: "
-                      f"{free_out / 2**30:.2f} GiB free, about "
-                      f"{need_out / 2**30:.2f} GiB needed.")
-            if free_src is not None and free_src < plan.bytes_to_check:
+                      f"{free_out / 2**30:.2f} GiB free, and the largest file "
+                      f"needs about {need_out / 2**30:.2f} GiB.")
+            if free_src is not None and free_src < big + FREE_RESERVE:
                 _fail(f"not enough free space on the Source drive: "
-                      f"{free_src / 2**30:.2f} GiB free, about "
-                      f"{plan.bytes_to_check / 2**30:.2f} GiB needed.")
+                      f"{free_src / 2**30:.2f} GiB free, and the largest file "
+                      f"needs about {(big + FREE_RESERVE) / 2**30:.2f} GiB.")
             _install_stop_handlers()
             run_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
             result = run_import(mf, device, opts, plan, run_id)
