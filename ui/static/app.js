@@ -1352,7 +1352,7 @@ const DIRS = [
 ];
 const NUMS = ["workers", "keep_above", "move_below", "frames"];
 const BOOLS = ["verify", "live_pairs", "name_match", "deep_pixel",
-               "import_to_source", "import_to_library"];
+               "import_to_source", "import_to_library", "import_keep_folders"];
 // The chosen device: picked, never typed, so it lives here rather than in an
 // input.  device_id is empty when device_path is an ordinary folder.
 let deviceCfg = { device_id: "", device_name: "", device_path: "" };
@@ -1582,7 +1582,8 @@ async function showImportPlan(r) {
         cfg.import_to_source ? "checked" : ""}> Into Source</label>
       <div class="path">${escapeHtml(cfg.import_source_dir
         || (cfg.source_dir ? `${cfg.source_dir}\\${cfg.device_name || ""}`
-                           : "(no Source folder set)"))}\\…</div>
+                           : "(no Source folder set)"))}${
+        cfg.import_keep_folders ? "\\…" : ""}</div>
       <label class="check"><input type="checkbox" id="imp-lib" ${
         cfg.import_to_library ? "checked" : ""}> Into the library</label>
       <div class="path">${escapeHtml(cfg.output_dir || "")}\\YYYY\\MM\\…</div>

@@ -3127,6 +3127,9 @@ def build_parser():
     g.add_argument("--source-subdir", default="",
                    help="folder inside Source that --to-source copies into "
                         "(default: Source/<device name>)")
+    g.add_argument("--flat", action="store_true",
+                   help="with --to-source, put every file straight in the "
+                        "import folder, without the device's subfolders")
     g.add_argument("--to-library", action="store_true",
                    help="add new files to the library, sorted into YYYY/MM")
     p.add_argument("--version", action="version", version=VERSION)

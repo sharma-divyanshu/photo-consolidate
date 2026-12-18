@@ -39,6 +39,9 @@ DEFAULTS = {
     # The folder inside Source that "Into Source" copies into.  Empty means
     # Source/<device name>/.
     "import_source_dir": "",
+    # Off: every file goes straight into that folder, the way Windows Photos
+    # copies, so the two can share one folder without doubling up.
+    "import_keep_folders": False,
 }
 
 # Which settings name a directory, and whether it must already exist.

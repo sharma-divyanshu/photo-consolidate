@@ -45,6 +45,10 @@ class ImportOptions:
     # Where Into Source puts files: a folder inside Source.  None means
     # Source/<device name>/.
     source_subdir: str | None = None
+    # Into Source puts every file straight in that folder, not in the
+    # device's own subfolders.  A folder another importer (Windows Photos)
+    # fills flat then gets the same names, so nothing lands there twice.
+    flat: bool = False
 
 
 @dataclass
@@ -282,14 +286,16 @@ def _free_path(path: str, sha256: str) -> tuple[str, bool]:
 
 def place_in_source(tmp_path: str, f: DeviceFile, opts: ImportOptions,
                     sha256: str, stem_hint: str | None = None) -> str:
-    """Copy into Source/<device>/<path on device>; -> the path written."""
+    """Copy into the import folder, under the device's own subfolders unless
+    the import is flat; -> the path written."""
     d, name = _split(f.rel_path)
     name = safe_name(name)
     if stem_hint:
         name = stem_hint + os.path.splitext(name)[1]
     base = opts.source_subdir or os.path.join(
         opts.source_root, pc.sanitize_component(opts.device_name, "device"))
-    target = os.path.join(base, *_clean_parts(d), name)
+    sub = [] if opts.flat else _clean_parts(d)
+    target = os.path.join(base, *sub, name)
     target, there = _free_path(target, sha256)
     if not there:
         os.makedirs(pc.lp(os.path.dirname(target)), exist_ok=True)
@@ -626,7 +632,8 @@ def _validate(args) -> ImportOptions:
                          output_root=args.output,
                          live_pairs=not args.no_live_pairs,
                          source_subdir=(args.source_subdir or None)
-                         if args.to_source else None)
+                         if args.to_source else None,
+                         flat=bool(args.flat))
 
 
 def main(args) -> int:

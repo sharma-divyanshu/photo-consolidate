@@ -908,3 +908,48 @@ def test_import_folder_is_created_and_consolidate_copies_nothing_again(tmp_path)
     pc.main(["run", "-i", str(src), "-o", str(out), "--apply"])
     assert os.listdir(str(out / "2021" / "05")) == ["IMG_20210503_101500.jpg"]
     assert len(_rows(out)) == 1
+
+
+# --------------------------------------------------------------------------
+# Into Source without the device's folders
+# --------------------------------------------------------------------------
+def _flat_import(tmp_path, files, existing=None):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    target = src / "Phone backup"
+    os.makedirs(str(target))
+    for rel, data in files.items():
+        _write(card / rel, data)
+    for name, data in (existing or {}).items():
+        _write(target / name, data)
+    code = _exit_code(_import_argv(card, out, "--to-source", "--flat",
+                                   "--source-subdir", str(target), "--apply",
+                                   src=src))
+    return code, target
+
+
+def test_flat_puts_every_file_straight_in_the_folder(tmp_path):
+    code, target = _flat_import(tmp_path, {
+        "DCIM/100APPLE/IMG_0001.JPG": b"first" * 9,
+        "DCIM/101APPLE/IMG_0002.JPG": b"second" * 9})
+    assert code == 0
+    assert sorted(os.listdir(str(target))) == ["IMG_0001.JPG", "IMG_0002.JPG"]
+
+
+def test_flat_keeps_both_when_two_folders_share_a_name(tmp_path):
+    code, target = _flat_import(tmp_path, {
+        "DCIM/100APPLE/IMG_0001.JPG": b"first" * 9,
+        "DCIM/101APPLE/IMG_0001.JPG": b"other" * 9})
+    assert code == 0
+    names = sorted(os.listdir(str(target)))
+    assert len(names) == 2 and names[0] == "IMG_0001.JPG"
+    got = sorted(_read(target / n) for n in names)
+    assert got == sorted([b"first" * 9, b"other" * 9])
+
+
+def test_flat_adds_nothing_for_a_photo_already_copied_there(tmp_path):
+    """What Windows Photos already put in the folder is not copied again."""
+    code, target = _flat_import(
+        tmp_path, {"DCIM/100APPLE/IMG_0001.JPG": b"same" * 9},
+        existing={"IMG_0001.JPG": b"same" * 9})
+    assert code == 0
+    assert os.listdir(str(target)) == ["IMG_0001.JPG"]

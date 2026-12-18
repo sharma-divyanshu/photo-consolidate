@@ -138,6 +138,8 @@ def build_command(action: str, cfg: dict, apply: bool,
             cmd += ["--device-id", cfg["device_id"]]
         if cfg.get("import_to_source"):
             cmd.append("--to-source")
+            if not cfg.get("import_keep_folders"):
+                cmd.append("--flat")
         if cfg.get("import_to_library"):
             cmd.append("--to-library")
         if not cfg.get("live_pairs", True):

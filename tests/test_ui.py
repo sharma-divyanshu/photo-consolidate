@@ -1646,7 +1646,7 @@ def test_import_command_line():
         "--device-path", "Internal shared storage/DCIM",
         "--device-name", "Pixel", "--progress-json",
         "-i", "/src", "--device-id", "\\\\?\\usb#phone",
-        "--to-source", "--to-library"]
+        "--to-source", "--flat", "--to-library"]
 
     lib_only = dict(base, import_to_source=False, source_dir="",
                     device_id="", live_pairs=False)
@@ -1750,3 +1750,15 @@ def test_config_keeps_the_import_folder(tmp_path, monkeypatch):
     config.save({"import_source_dir": str(tmp_path / "src" / "Phone backup")})
     assert config.load()["import_source_dir"] == os.path.abspath(
         str(tmp_path / "src" / "Phone backup"))
+
+
+def test_import_into_source_is_flat_unless_folders_are_kept():
+    from ui.jobs import build_command
+    cfg = {"output_dir": "/lib", "source_dir": "/src", "device_path": "DCIM",
+           "device_name": "Pixel", "import_to_source": True,
+           "import_to_library": False}
+    assert config.DEFAULTS["import_keep_folders"] is False
+    assert "--flat" in build_command("import", cfg, apply=False)
+    kept = build_command("import", dict(cfg, import_keep_folders=True),
+                         apply=False)
+    assert "--flat" not in kept
