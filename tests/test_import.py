@@ -596,3 +596,20 @@ def test_near_dupes_covers_imported_files(tmp_path):
     n = mf.db.execute("SELECT COUNT(*) FROM nd").fetchone()[0]
     mf.close()
     assert n == 1
+
+
+# --------------------------------------------------------------------------
+# Task 6: the Windows Portable Devices backend (checked by hand on a phone)
+# --------------------------------------------------------------------------
+def test_device_wpd_imports_on_any_platform(monkeypatch):
+    import device_wpd
+    monkeypatch.setattr(device_wpd.sys, "platform", "darwin")
+    with pytest.raises(device_wpd.DeviceUnavailable) as e:
+        device_wpd.list_devices()
+    assert "Windows" in str(e.value)
+
+
+def test_device_unavailable_says_what_to_do():
+    import device_wpd
+    msg = str(device_wpd.DeviceUnavailable.for_device("Divya's iPhone"))
+    assert "Divya's iPhone" in msg and "unlock" in msg and "Trust" in msg

@@ -23,3 +23,8 @@ imagehash>=4.3
 
 # Progress bars.  Optional - the script runs fine without it.
 tqdm>=4.66
+
+# Importing from a phone: Windows Portable Devices, which is how Windows exposes
+# a phone (it gets no drive letter).  Pure python.  Not needed for SD cards or
+# cameras that mount as a drive, and not used off Windows.
+comtypes>=1.2; sys_platform == "win32"
