@@ -1228,6 +1228,16 @@ CREATE TABLE IF NOT EXISTS nd(
     cluster INTEGER, cluster_size INTEGER,
     excluded INTEGER NOT NULL DEFAULT 0
 );
+-- What each import has already checked, per device, so the next import only
+-- transfers files that were added since.  `outcome` is 'new' (placed) or
+-- 'known' (the library already had it).  A device file matches its row only
+-- while its size and mtime are unchanged.
+CREATE TABLE IF NOT EXISTS imported(
+    device TEXT NOT NULL, persistent_id TEXT NOT NULL, rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL, mtime REAL NOT NULL, sha256 TEXT,
+    outcome TEXT NOT NULL, file_id INTEGER, at TEXT NOT NULL,
+    PRIMARY KEY(device, persistent_id)
+);
 -- ix_nd_cluster is created by _migrate rather than here: on a manifest older
 -- than these columns the CREATE TABLE above is a no-op, so an index over
 -- `cluster` in this script would fail before the ALTER TABLEs could add it.
@@ -1253,7 +1263,8 @@ class Manifest:
         have = {r[1] for r in self.db.execute("PRAGMA table_info(files)")}
         for col, decl in (("seen_run", "TEXT"),
                           ("excluded", "INTEGER NOT NULL DEFAULT 0"),
-                          ("dhash", "TEXT"), ("phash", "TEXT")):
+                          ("dhash", "TEXT"), ("phash", "TEXT"),
+                          ("imported_run", "TEXT")):
             if col not in have:
                 self.db.execute(f"ALTER TABLE files ADD COLUMN {col} {decl}")
         # A manifest written before the gallery had a Near duplicates view has
@@ -1266,6 +1277,10 @@ class Manifest:
                 self.db.execute(f"ALTER TABLE nd ADD COLUMN {col} {decl}")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_nd_cluster "
                         "ON nd(cluster, path)")
+        # The gallery's Imported view: one import's rows, by date.  Created here
+        # rather than in SCHEMA for the same reason as ix_nd_cluster.
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_files_imported "
+                        "ON files(imported_run, ts, id)")
 
     def _gate_dedup_algo(self):
         """Drop tier-2 caches written by an older, differently-behaved hash.
@@ -3007,11 +3022,13 @@ def build_parser():
         description="Consolidate a photo/video backup into a YYYY/MM tree "
                     "with global deduplication.  Source is never modified.")
     p.add_argument("command",
-                   choices=["scan", "plan", "apply", "run", "audit", "near-dupes"],
+                   choices=["scan", "plan", "apply", "run", "audit", "near-dupes",
+                            "import"],
                    help="scan: index the source.  plan: dates, hashes, dedup, "
                         "destinations.  apply: copy (needs --apply).  "
                         "run: scan+plan+apply.  audit: verify every media file "
-                        "is accounted for.  near-dupes: report on the output.")
+                        "is accounted for.  near-dupes: report on the output.  "
+                        "import: copy new photos from a phone, camera or card.")
     p.add_argument("-i", "--input", help="source directory (read-only)")
     p.add_argument("-o", "--output", required=True, help="destination directory")
     p.add_argument("--apply", action="store_true",
@@ -3035,6 +3052,18 @@ def build_parser():
     p.add_argument("--distance", type=int, default=8,
                    help="tier-3 and near-dupes: max perceptual hash distance "
                         "(default 8)")
+    g = p.add_argument_group("import")
+    g.add_argument("--device-id", default="",
+                   help="Windows portable-device id; leave out when "
+                        "--device-path is an ordinary folder (an SD card)")
+    g.add_argument("--device-path", default="",
+                   help="folder on the device, e.g. 'Internal Storage/DCIM'")
+    g.add_argument("--device-name", default="",
+                   help="name used for Source/<name>/ and the import ledger")
+    g.add_argument("--to-source", action="store_true",
+                   help="add new files to Source, keeping the device's folders")
+    g.add_argument("--to-library", action="store_true",
+                   help="add new files to the library, sorted into YYYY/MM")
     p.add_argument("--version", action="version", version=VERSION)
     return p
 
@@ -3051,6 +3080,12 @@ def main(argv=None):
     standalone = args.command in ("near-dupes", "audit")
     needs_source = args.command in ("scan", "plan", "run")
     args.output = os.path.abspath(args.output)
+    if args.command == "import":
+        if args.input:
+            args.input = os.path.abspath(args.input)
+        report_env()
+        import device_import
+        return device_import.main(args)
     if needs_source and not args.input:
         log(f"ERROR: --input is required for '{args.command}'.")
         sys.exit(2)
