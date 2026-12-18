@@ -466,6 +466,12 @@ CHUNK = 1 << 20
 EDGE = 64 * 1024
 
 
+def is_device_src(src: str) -> bool:
+    """A row imported straight into the library from a device has no file in
+    Source; its `src` is a label, `device:<name>/<path>`, never a path."""
+    return src.startswith("device:")
+
+
 def sha256_file(path: str, tick=None) -> str:
     h = hashlib.sha256()
     with open(lp(path), "rb") as fh:

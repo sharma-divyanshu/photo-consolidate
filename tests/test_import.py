@@ -176,3 +176,153 @@ def test_migrate_adds_imported_run_to_an_old_manifest(tmp_path):
     mf.close()
     assert "imported_run" in cols
     assert "ix_files_imported" in idx
+
+
+# --------------------------------------------------------------------------
+# Task 3: transfer, and "does the library already have it?"
+# --------------------------------------------------------------------------
+from test_dedup import make_jpeg  # noqa: E402
+
+
+class CountingDevice(ds.FolderDevice):
+    def __init__(self, root, name, prefix=""):
+        super().__init__(root, name)
+        self.opens = 0
+        self.prefix = prefix
+
+    def walk(self):
+        for f in super().walk():
+            yield ds.DeviceFile(f.object_id, self.prefix + f.persistent_id,
+                                f.rel_path, f.size, f.mtime)
+
+    def open(self, f):
+        self.opens += 1
+        return super().open(f)
+
+
+class _Broken:
+    def __init__(self, fh, after):
+        self.fh, self.left = fh, after
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            raise OSError("device disconnected")
+        b = self.fh.read(min(n if n > 0 else self.left, self.left))
+        self.left -= len(b)
+        return b
+
+    def close(self):
+        self.fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+class FlakyDevice(ds.FolderDevice):
+    def __init__(self, root, name, bad):
+        super().__init__(root, name)
+        self.bad = bad
+
+    def open(self, f):
+        fh = super().open(f)
+        return _Broken(fh, 10) if f.rel_path == self.bad else fh
+
+
+def _opts(out, src=None, name="Phone", to_library=True):
+    return di.ImportOptions(device_name=name, to_source=src is not None,
+                            to_library=to_library,
+                            source_root=str(src) if src else None,
+                            output_root=str(out))
+
+
+def _apply(dev, out, src=None, to_library=True):
+    mf = pc.Manifest(str(out))
+    try:
+        opts = _opts(out, src, dev.name, to_library)
+        plan = di.plan_import(mf, dev, opts)
+        res = di.run_import(mf, dev, opts, plan, "run1")
+        mf.commit()
+        return res
+    finally:
+        mf.close()
+
+
+def _planned_library(tmp_path, files):
+    """A Source holding `files` ({rel: bytes}), planned (not applied) into out."""
+    src, out = tmp_path / "src", tmp_path / "out"
+    for rel, data in files.items():
+        _write(src / rel, data)
+    # junk test bytes log decode errors (exit 1); only a usage error matters
+    assert pc.main(["run", "-i", str(src), "-o", str(out)]) in (0, 1)
+    return src, out
+
+
+def test_known_by_bytes_even_when_the_library_never_hashed_it(tmp_path):
+    data = b"unique-size-photo" * 37
+    src, out = _planned_library(tmp_path, {"old/p.jpg": data})
+    mf = pc.Manifest(str(out))
+    assert mf.db.execute("SELECT sha256 FROM files").fetchone()[0] is None
+    mf.close()
+    _write(tmp_path / "card" / "DCIM" / "IMG_7.JPG", data)
+    res = _apply(ds.FolderDevice(str(tmp_path / "card"), "Phone"), out)
+    assert (res["known"], res["new"]) == (1, 0)
+
+
+def test_known_by_payload_after_exif_strip(tmp_path):
+    src, out = _planned_library(tmp_path, {"old/p.jpg": make_jpeg()})
+    other = make_jpeg(app0=b"JFIF\x00\x01\x02\x00\x00\x48\x00\x48\x00\x00XX")
+    assert other != make_jpeg()
+    _write(tmp_path / "card" / "IMG_1.JPG", other)
+    res = _apply(ds.FolderDevice(str(tmp_path / "card"), "Phone"), out)
+    assert (res["known"], res["new"]) == (1, 0)
+
+
+def test_second_import_transfers_nothing(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for n in "abc":
+        _write(card / f"{n}.jpg", n.encode() * 30)
+    dev = CountingDevice(str(card), "Phone")
+    _apply(dev, out)
+    assert dev.opens == 3
+    dev.opens = 0
+    _apply(dev, out)
+    assert dev.opens == 0
+
+
+def test_reset_phone_is_still_recognized(tmp_path):
+    data = b"q" * 77
+    src, out = _planned_library(tmp_path, {"old/q.jpg": data})
+    _write(tmp_path / "card" / "q.jpg", data)
+    _apply(CountingDevice(str(tmp_path / "card"), "Phone"), out)
+    reset = CountingDevice(str(tmp_path / "card"), "Phone", prefix="new-")
+    res = _apply(reset, out)
+    assert reset.opens == 1
+    assert res["known"] == 1
+
+
+def test_leftovers_from_a_killed_run_are_cleared(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "a.jpg", b"a" * 20)
+    stray = _write(out / ".import_tmp" / "x.part", b"half a photo")
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert not os.path.exists(stray)
+    assert os.listdir(str(out / ".import_tmp")) == []
+
+
+def test_failed_stream_leaves_no_file_and_no_ledger_row(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for n in "abc":
+        _write(card / f"{n}.jpg", n.encode() * 30)
+    res = _apply(FlakyDevice(str(card), "Phone", bad="b.jpg"), out)
+    assert res["errors"] == 1
+    assert res["new"] + res["known"] == 2
+    assert os.listdir(str(out / ".import_tmp")) == []
+    mf = pc.Manifest(str(out))
+    ledger = {r[0] for r in mf.db.execute("SELECT rel_path FROM imported")}
+    errs = mf.db.execute("SELECT phase, path FROM errors").fetchall()
+    mf.close()
+    assert ledger == {"a.jpg", "c.jpg"}
+    assert [tuple(e) for e in errs] == [("import", "b.jpg")]

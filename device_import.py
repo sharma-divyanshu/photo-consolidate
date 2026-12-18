@@ -15,8 +15,10 @@ Like every other command, nothing is written without --apply.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
+from datetime import datetime
 from dataclasses import dataclass, field
 
 import photo_consolidate as pc
@@ -65,6 +67,182 @@ def plan_import(mf, device, opts: ImportOptions) -> ImportPlan:
     return plan
 
 
+TMP_DIRNAME = ".import_tmp"
+LEDGER_COMMIT_EVERY = 200
+
+
+def _clear_staging(tmp_dir: str):
+    """Empty the staging folder.  Run at the start as well as the end: the
+    UI's Cancel terminates the process, so a `finally` cannot be relied on."""
+    try:
+        entries = os.listdir(pc.lp(tmp_dir))
+    except OSError:
+        return
+    for name in entries:
+        try:
+            os.remove(pc.lp(os.path.join(tmp_dir, name)))
+        except OSError:
+            pass
+
+
+def transfer(device, f: DeviceFile, tmp_dir: str) -> tuple[str, str]:
+    """Stream one device file into staging; -> (path, sha256).
+
+    The file only appears under its final name once it is whole, so a phone
+    unplugged mid-file leaves nothing that looks finished.
+    """
+    os.makedirs(pc.lp(tmp_dir), exist_ok=True)
+    base = pc.sanitize_component(f.rel_path.rsplit("/", 1)[-1], "unnamed")
+    path = os.path.join(tmp_dir, f"{pc.hash6(f.persistent_id)}_{base}")
+    part = path + ".part"
+    h = hashlib.sha256()
+    try:
+        with device.open(f) as fi, open(pc.lp(part), "wb") as fo:
+            while True:
+                b = fi.read(pc.CHUNK)
+                if not b:
+                    break
+                h.update(b)
+                fo.write(b)
+            fo.flush()
+            os.fsync(fo.fileno())
+        try:
+            os.utime(pc.lp(part), (f.mtime, f.mtime))
+        except (OSError, ValueError, OverflowError):
+            pass        # a device date is not worth failing a good copy over
+        os.replace(pc.lp(part), pc.lp(path))
+    except BaseException:
+        try:
+            os.remove(pc.lp(part))
+        except OSError:
+            pass
+        raise
+    return path, h.hexdigest()
+
+
+def _row_bytes_path(mf, row, output_root: str) -> str | None:
+    """Somewhere this row's bytes can be read: its source, else its copy in
+    the library.  A device: source is never opened -- there is no such path."""
+    if not pc.is_device_src(row["src"]) and os.path.exists(pc.lp(row["src"])):
+        return row["src"]
+    if row["copied"] and row["dest"]:
+        return os.path.join(output_root, row["dest"].replace("/", os.sep))
+    return None
+
+
+# Rows whose content still exists somewhere: in Source, or copied into the
+# library.  A file gone from Source and never copied cannot vouch for anything.
+_PRESENT = "(action IS NOT 'missing' OR copied=1)"
+
+
+def find_known(mf, path: str, size: int, sha256: str,
+               output_root: str) -> int | None:
+    """Id of a row holding the same bytes, or the same image re-saved.
+
+    Many rows carry no sha256: the scan only hashes files whose size is shared,
+    so a lookup on the stored column alone would let real duplicates through.
+    Same-size rows are hashed here on demand instead, and the hash is kept.
+    """
+    for r in mf.db.execute(
+            "SELECT id,src,dest,copied,sha256 FROM files WHERE size=? "
+            f"AND {_PRESENT}", (size,)).fetchall():
+        theirs = r["sha256"]
+        if theirs is None:
+            where = _row_bytes_path(mf, r, output_root)
+            if where is None:
+                continue
+            try:
+                theirs = pc.sha256_file(where)
+            except OSError:
+                continue
+            if where == r["src"]:
+                mf.db.execute("UPDATE files SET sha256=? WHERE id=?",
+                              (theirs, r["id"]))
+        if theirs == sha256:
+            return r["id"]
+
+    ext = os.path.splitext(path)[1].lower()
+    if pc.classify(path) != "picture":
+        return None
+    _dto, _dtc, w, h, _n, _problem = pc.read_image_meta(path, ext)
+    pkey = pc.payload_prefilter_key(path, ext, size, w, h)
+    if pkey is None:
+        return None
+    mine = pc.payload_hash_file(path, ext)
+    if mine is None:
+        return None
+    for r in mf.db.execute(
+            "SELECT id,src,dest,copied,ext,payload FROM files WHERE pkey=? "
+            f"AND {_PRESENT}", (pkey,)).fetchall():
+        theirs = r["payload"]
+        if theirs is None:
+            where = _row_bytes_path(mf, r, output_root)
+            if where is None:
+                continue
+            theirs = pc.payload_hash_file(where, r["ext"]) or "-"
+            mf.db.execute("UPDATE files SET payload=? WHERE id=?",
+                          (theirs, r["id"]))
+        if theirs == mine:
+            return r["id"]
+    return None
+
+
+def _ledger(mf, opts, f: DeviceFile, sha256, outcome, file_id):
+    mf.db.execute(
+        "INSERT OR REPLACE INTO imported(device,persistent_id,rel_path,size,"
+        "mtime,sha256,outcome,file_id,at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (opts.device_name, f.persistent_id, f.rel_path, f.size, f.mtime,
+         sha256, outcome, file_id, datetime.now().isoformat(timespec="seconds")))
+
+
+def place_new(mf, device, opts, f: DeviceFile, tmp_path: str, sha256: str,
+              run_id: str, ctx: dict) -> int | None:
+    """Put a file the library does not have where the options say."""
+    return None
+
+
+def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
+               run_id: str) -> dict:
+    """Transfer and check every file in the plan; place the new ones."""
+    tmp_dir = os.path.join(opts.output_root, TMP_DIRNAME)
+    os.makedirs(pc.lp(tmp_dir), exist_ok=True)
+    _clear_staging(tmp_dir)
+    res = {"new": 0, "known": 0, "errors": 0}
+    ctx: dict = {}
+    try:
+        for i, f in enumerate(pc.progress(plan.to_check,
+                                          total=len(plan.to_check),
+                                          desc="import"), 1):
+            tmp = None
+            try:
+                tmp, sha = transfer(device, f, tmp_dir)
+                known = find_known(mf, tmp, f.size, sha, opts.output_root)
+                if known is not None:
+                    _ledger(mf, opts, f, sha, "known", known)
+                    res["known"] += 1
+                else:
+                    fid = place_new(mf, device, opts, f, tmp, sha, run_id, ctx)
+                    _ledger(mf, opts, f, sha, "new", fid)
+                    res["new"] += 1
+            except Exception as e:
+                res["errors"] += 1
+                mf.error(None, "import", f.rel_path, f"{type(e).__name__}: {e}")
+            finally:
+                if tmp:
+                    try:
+                        os.remove(pc.lp(tmp))
+                    except OSError:
+                        pass
+            if i % LEDGER_COMMIT_EVERY == 0:
+                mf.commit()
+    finally:
+        mf.commit()
+        _clear_staging(tmp_dir)
+    pc.log(f"[import] {res['new']:,} new, {res['known']:,} already in the "
+           f"library, {res['errors']:,} errors")
+    return res
+
+
 def _fail(msg: str):
     pc.log(f"ERROR: {msg}")
     sys.exit(2)
@@ -104,7 +282,6 @@ def main(args) -> int:
                f"({plan.bytes_to_check / 2**30:.2f} GiB)")
         result = {"new": 0, "known": 0, "errors": 0}
         if args.apply and plan.to_check:
-            from datetime import datetime
             run_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
             result = run_import(mf, device, opts, plan, run_id)
         elif not args.apply:
