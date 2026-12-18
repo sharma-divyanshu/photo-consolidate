@@ -21,7 +21,7 @@
 - Library-only rows use `src = "device:<device_name>/<rel_path>"`.
 - `comtypes` is imported lazily and only on Windows. Add it to `requirements.txt` as `comtypes>=1.2; sys_platform == "win32"`.
 - All paths go through `lp()`, and every device-derived name component goes through `sanitize_component`.
-- This project is not a git repository, so there are no commit steps. A task's checkpoint is the full suite passing: `.venv\Scripts\python.exe -m pytest tests -q`. Before Task 1, install pytest into the venv once: `.venv\Scripts\python.exe -m pip install pytest`.
+- Work on a branch `feature/device-import`, never on `main`. Each task ends once the full suite passes (`.venv\Scripts\python.exe -m pytest tests -q`), followed by one commit for that task. Commit messages read `import: <what the task delivered>`. Before Task 1, install pytest into the venv once: `.venv\Scripts\python.exe -m pip install pytest`.
 
 ## Review Focus
 
