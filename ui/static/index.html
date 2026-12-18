@@ -25,6 +25,9 @@
 <!-- ------------------------------------------------------------------ -->
 <section id="page-gallery" class="page">
   <div class="actions" id="actions">
+    <button class="act" data-action="import" id="btn-import"
+            title="Copy every photo and video on your phone, camera or card that
+the library does not already have. Shows a plan first.">Import from device</button>
     <button class="act" data-action="scan"
             title="Read the source and record what is there. Changes nothing.">Scan source</button>
     <button class="act primary" data-action="consolidate"
@@ -97,6 +100,22 @@ every picture in the library.">Find near-duplicates</button>
     <h2>Directories</h2>
     <p class="hint">The source is opened read-only and is never written to.</p>
     <div id="dirs"></div>
+
+    <h2>Import from a phone or camera</h2>
+    <p class="hint">The device is only read, never changed. Each import brings in
+       what the library does not already have, recognised by content, so a
+       renamed or re-saved copy is still skipped.</p>
+    <div class="dir">
+      <label>Device</label>
+      <input id="cfg-device" readonly placeholder="No device chosen">
+      <span class="free"></span>
+      <button class="act ghost" id="btn-pick-device">Choose phone…</button>
+      <button class="act ghost" id="btn-pick-card">Use a folder…</button>
+    </div>
+    <label class="check"><input type="checkbox" id="import_to_source">
+      Into Source — keeps the device's own folders, under Source/&lt;device&gt;/</label>
+    <label class="check"><input type="checkbox" id="import_to_library">
+      Into the library — sorted into year and month folders</label>
 
     <h2>Consolidation</h2>
     <div class="row">

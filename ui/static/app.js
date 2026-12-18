@@ -79,6 +79,8 @@ const VIEW_HINTS = {
   source: "Every picture and video found in the source, as it sits there now.",
   library: "Files already copied into the consolidated tree, duplicates "
            + "collapsed.",
+  imported: "What the most recent import from a phone, camera or card "
+            + "brought into the library.",
   pending: "Everything decided and not yet carried out: files the plan will "
            + "copy out of the source, and files a split will move out of the "
            + "library. Anything you have left in place has already dropped out "
@@ -830,6 +832,7 @@ const ACTIONS = {
   consolidate:   { label: "Dedup & consolidate", writes: true },
   classify:      { label: "Split non-photos",    writes: true },
   "near-dupes":  { label: "Find near-duplicates", writes: false },
+  import:        { label: "Import from device",  writes: true },
 };
 
 // Everything needed to redraw the job's state from scratch.  The progress used
@@ -854,6 +857,7 @@ $("#jobchip").onclick = () => (busy ? showProgress() : showPlan());
 /** First click on an action.  Classify asks about an unfinished plan first;
  *  everything else starts straight away. */
 async function startAction(action) {
+  if (action === "import") return startImport();
   if (action === "classify") {
     let plan = null;
     // Only an offer. If the lookup fails the run still works, it just costs the
@@ -1234,12 +1238,15 @@ const actionLabel = (a) => (ACTIONS[a] || {}).label || a;
 
 const confirmLabel = (action, r) => action === "consolidate"
   ? `Copy ${fmtNum(r.to_copy ?? 0)} files (${fmtBytes(r.write_bytes ?? 0)})`
+  : action === "import"
+  ? `Import ${fmtNum(r.to_check ?? 0)} files`
   : `Move ${fmtNum(r.moved ?? 0)} files`;
 
 /** Draw the plan and its confirm button from `pending`, however often asked. */
 function showPlan() {
   if (!pending) return;
   const { action, result } = pending;
+  if (action === "import") return showImportPlan(result);
   showModal(`${actionLabel(action)} — plan`, planHtml(action, result), [
     // "Close", not "Cancel": the plan is kept on the chip either way, and
     // labelling a dismissal as a cancellation implies it was thrown away.
@@ -1252,8 +1259,20 @@ function planHtml(action, r, done) {
   const rows = [];
   const add = (k, v, big) => rows.push(
     `<div class="k">${k}</div><div class="v ${big ? "big" : ""}">${v}</div>`);
+  if (action === "import") {
+    if (done && r.applied) {
+      add("Imported", fmtNum(r.new), true);
+      add("Already in the library", fmtNum(r.known));
+      if (r.errors) add("Could not be read", fmtNum(r.errors));
+    } else {
+      add("Files on the device", fmtNum(r.on_device));
+      add("Already checked on an earlier import", fmtNum(r.already_checked));
+      add("To transfer and check", `${fmtNum(r.to_check)} (${
+        fmtBytes(r.bytes_to_check)})`, true);
+    }
+    return `<div class="stats">${rows.join("")}</div>`;
+  }
   if (action === "classify") {
-    add("Kept in place", fmtNum(r.kept));
     add("Needs review", fmtNum(r.review), true);
     add("Moved as non-photo", fmtNum(r.moved), true);
     add("Total classified", fmtNum(r.total));
@@ -1327,7 +1346,11 @@ const DIRS = [
   ["review_dir", "Review", "Anything the classifier is unsure about."],
 ];
 const NUMS = ["workers", "keep_above", "move_below", "frames"];
-const BOOLS = ["verify", "live_pairs", "name_match", "deep_pixel"];
+const BOOLS = ["verify", "live_pairs", "name_match", "deep_pixel",
+               "import_to_source", "import_to_library"];
+// The chosen device: picked, never typed, so it lives here rather than in an
+// input.  device_id is empty when device_path is an ordinary folder.
+let deviceCfg = { device_id: "", device_name: "", device_path: "" };
 
 async function loadConfig() {
   const data = await api("/api/config");
@@ -1346,6 +1369,9 @@ async function loadConfig() {
   }
   NUMS.forEach((k) => $(`#${k}`).value = c[k]);
   BOOLS.forEach((k) => $(`#${k}`).checked = !!c[k]);
+  deviceCfg = { device_id: c.device_id || "", device_name: c.device_name || "",
+                device_path: c.device_path || "" };
+  paintDevice();
   markPickerAvailability();
   renderErrors(data.errors);
   $("#cfgpath").textContent = `Saved in ${data.config_path}`;
@@ -1396,6 +1422,7 @@ $("#save").onclick = async () => {
   DIRS.forEach(([k]) => body[k] = $(`#cfg-${k}`).value.trim());
   NUMS.forEach((k) => body[k] = parseFloat($(`#${k}`).value));
   BOOLS.forEach((k) => body[k] = $(`#${k}`).checked);
+  Object.assign(body, deviceCfg);
   try {
     const data = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
     renderErrors(data.errors);
@@ -1413,6 +1440,162 @@ $("#clearthumbs").onclick = async () => {
   $("#saved").textContent = `Removed ${fmtNum(r.removed)} thumbnails`;
   setTimeout(() => $("#saved").textContent = "", 2500);
 };
+
+// ---------------------------------------------------------------- import
+function deviceLabel(d) {
+  if (!d.device_path) return "";
+  return d.device_id ? `${d.device_name} · ${d.device_path}` : d.device_path;
+}
+
+function paintDevice() {
+  $("#cfg-device").value = deviceLabel(deviceCfg);
+}
+
+const looksLikeIphone = (name) => /iphone|ipad|apple/i.test(name || "");
+
+$("#btn-pick-card").onclick = async () => {
+  // An SD card or a camera that mounts as a drive is just a folder.
+  if (!hasPicker()) {
+    const p = prompt("Path of the card or camera folder (e.g. F:\\DCIM)",
+                     deviceCfg.device_id ? "" : deviceCfg.device_path);
+    if (p) setDevice("", "", p.trim());
+    return;
+  }
+  const p = await window.pywebview.api.pick_folder(
+    deviceCfg.device_id ? "" : deviceCfg.device_path);
+  if (p) setDevice("", "", p);
+};
+
+function setDevice(id, name, path) {
+  const folderName = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "card";
+  deviceCfg = { device_id: id, device_name: name || folderName, device_path: path };
+  paintDevice();
+  renderErrors(["Device chosen. Press Save settings to keep it."]);
+}
+
+$("#btn-pick-device").onclick = () => pickDevice();
+
+async function pickDevice() {
+  showModal("Choose a phone or camera", `<p class="hint">Looking for devices…</p>`,
+    [button("Cancel", "ghost", closeModal)]);
+  let r;
+  try { r = await api("/api/devices"); }
+  catch (e) { r = { devices: [], error: e.message }; }
+  if (!r.devices.length) {
+    showModal("Choose a phone or camera", `<p>${escapeHtml(r.error ||
+      "No phone or camera found. Plug it in with a USB cable and unlock it. "
+      + "An iPhone asks whether to trust this computer: tap Trust. An "
+      + "Android phone may need \"File transfer\" chosen in its USB "
+      + "notification.")}</p>`, [
+      button("Try again", "", pickDevice), button("Close", "ghost", closeModal)]);
+    return;
+  }
+  const body = document.createElement("div");
+  body.className = "devlist";
+  r.devices.forEach((d) => {
+    const b = button(d.name, "ghost", () => browseDevice(d, ""));
+    body.appendChild(b);
+  });
+  showModal("Choose a phone or camera", "", [button("Cancel", "ghost", closeModal)]);
+  $("#modal-body").appendChild(body);
+}
+
+async function browseDevice(dev, path) {
+  showModal(dev.name, `<p class="hint">Reading folders…</p>`,
+            [button("Cancel", "ghost", closeModal)]);
+  let r;
+  try {
+    r = await api(`/api/devices/folders?id=${encodeURIComponent(dev.id)}`
+      + `&path=${encodeURIComponent(path)}&name=${encodeURIComponent(dev.name)}`);
+  } catch (e) { r = { folders: [], error: e.message }; }
+  const up = path.split("/").slice(0, -1).join("/");
+  const foot = [button("Cancel", "ghost", closeModal)];
+  if (path) foot.unshift(button("Back", "ghost", () => browseDevice(dev, up)));
+  if (path) foot.push(button("Use this folder", "primary", () => {
+    setDevice(dev.id, dev.name, path); closeModal();
+  }));
+  const hint = path ? "" : `<p class="hint">Pick the storage, then the
+    folder your photos are in — usually DCIM.</p>`;
+  showModal(dev.name, `<div class="crumbs">${escapeHtml(dev.name)}${
+      path ? " / " + escapeHtml(path) : ""}</div>${hint}${
+      r.error ? `<div class="errors"><div>${escapeHtml(r.error)}</div></div>` : ""}`,
+    foot);
+  const list = document.createElement("div");
+  list.className = "devlist";
+  r.folders.forEach((f) => list.appendChild(button(f, "ghost",
+    () => browseDevice(dev, path ? `${path}/${f}` : f))));
+  if (!r.folders.length && !r.error) {
+    list.innerHTML = `<p class="hint">No folders in here.</p>`;
+  }
+  $("#modal-body").appendChild(list);
+}
+
+/** Before planning an import, make sure the device is actually there: a
+ *  locked phone fails deep inside the job with a far less useful message. */
+async function startImport() {
+  const cfg = (await api("/api/config")).config;
+  if (!cfg.device_path) {
+    showModal("Import from device", `<p>Choose your phone, camera or card in
+      Settings first.</p>`, [
+      button("Open Settings", "primary", () => {
+        closeModal();
+        $$(".tab").find((t) => t.dataset.page === "config").click();
+      }),
+      button("Close", "ghost", closeModal)]);
+    return;
+  }
+  if (cfg.device_id) {
+    let r;
+    try { r = await api("/api/devices"); } catch (e) { r = { devices: [] }; }
+    if (!r.devices.some((d) => d.id === cfg.device_id)) {
+      showModal("Import from device", `<p>Connect ${escapeHtml(cfg.device_name)}
+        and unlock it.${looksLikeIphone(cfg.device_name)
+          ? " If it asks whether to trust this computer, tap Trust." : ""}</p>`,
+        [button("Try again", "primary", () => { closeModal(); startImport(); }),
+         button("Close", "ghost", closeModal)]);
+      return;
+    }
+  }
+  runAction("import", false);
+}
+
+async function showImportPlan(r) {
+  const cfg = (await api("/api/config").catch(() => ({ config: {} }))).config;
+  const iphone = looksLikeIphone(cfg.device_name) ? `<div class="callout">On an
+    iPhone, set <b>Settings → Photos → Transfer to Mac or PC</b> to <b>Keep
+    Originals</b>. On <i>Automatic</i> the phone converts photos while sending,
+    so they no longer match the copies you already have and come in again.</div>`
+    : "";
+  const nothing = !r.to_check;
+  const body = `<p class="hint">From ${escapeHtml(deviceLabel(cfg))}</p>
+    ${planHtml("import", r)}
+    <div class="import-targets">
+      <label class="check"><input type="checkbox" id="imp-src" ${
+        cfg.import_to_source ? "checked" : ""}> Into Source</label>
+      <div class="path">${escapeHtml(cfg.source_dir || "(no Source folder set)")}${
+        cfg.source_dir ? "\\" + escapeHtml(cfg.device_name || "") + "\\…" : ""}</div>
+      <label class="check"><input type="checkbox" id="imp-lib" ${
+        cfg.import_to_library ? "checked" : ""}> Into the library</label>
+      <div class="path">${escapeHtml(cfg.output_dir || "")}\\YYYY\\MM\\…</div>
+    </div>${iphone}
+    <p class="hint">${nothing ? "Nothing new to bring in."
+      : "Nothing has been copied yet. Files the library already has are "
+      + "checked and skipped."}</p>`;
+  const go = button(confirmLabel("import", r), "primary", async () => {
+    const targets = { import_to_source: $("#imp-src").checked,
+                      import_to_library: $("#imp-lib").checked };
+    try {
+      await api("/api/config", { method: "POST", body: JSON.stringify(targets) });
+    } catch (e) { /* the job's own check will say what is wrong */ }
+    runAction("import", true);
+  });
+  showModal("Import from device — plan", body,
+            [button("Close", "ghost", closeModal), go]);
+  const sync = () => {
+    go.disabled = nothing || !($("#imp-src").checked || $("#imp-lib").checked);
+  };
+  $("#imp-src").onchange = sync; $("#imp-lib").onchange = sync; sync();
+}
 
 // ---------------------------------------------------------------- boot
 (async function boot() {

@@ -1628,3 +1628,93 @@ def test_a_held_file_is_no_part_of_the_plan_the_ui_offers_to_continue(tmp_path):
     st.close()
     p = classify_plan(cfg)
     assert p["files"] == 1 and p["excluded"] == 1
+
+
+# --------------------------------------------------------------------------
+# importing from a phone or camera
+# --------------------------------------------------------------------------
+def test_import_command_line():
+    import sys as _sys
+    from ui.jobs import CONSOLIDATE, build_command
+    base = {"output_dir": "/lib", "source_dir": "/src",
+            "device_id": "\\\\?\\usb#phone", "device_name": "Pixel",
+            "device_path": "Internal shared storage/DCIM",
+            "import_to_source": True, "import_to_library": True,
+            "live_pairs": True}
+    assert build_command("import", base, apply=False) == [
+        _sys.executable, CONSOLIDATE, "import", "-o", "/lib",
+        "--device-path", "Internal shared storage/DCIM",
+        "--device-name", "Pixel", "--progress-json",
+        "-i", "/src", "--device-id", "\\\\?\\usb#phone",
+        "--to-source", "--to-library"]
+
+    lib_only = dict(base, import_to_source=False, source_dir="",
+                    device_id="", live_pairs=False)
+    cmd = build_command("import", lib_only, apply=True)
+    assert "-i" not in cmd and "--device-id" not in cmd
+    assert "--to-source" not in cmd and "--to-library" in cmd
+    assert "--no-live-pairs" in cmd and cmd[-1] == "--apply"
+
+
+def test_import_is_a_write_action():
+    from ui.jobs import WRITES
+    assert "import" in WRITES
+
+
+def test_imported_view_shows_only_the_last_import(tmp_path):
+    rows = [("old.jpg", "2019-07-14 10:00:00", "copy", 1, "a/old.jpg"),
+            ("new1.jpg", "2019-07-15 10:00:00", "copy", 1, "a/new1.jpg"),
+            ("new2.jpg", "2019-07-16 10:00:00", "copy", 1, "a/new2.jpg"),
+            ("plain.jpg", "2019-07-17 10:00:00", "copy", 1, "a/plain.jpg")]
+    out = make_manifest(tmp_path, rows)
+    db = sqlite3.connect(os.path.join(out, ".photo_consolidate.sqlite"))
+    db.execute("UPDATE files SET imported_run='r1' WHERE name='old.jpg'")
+    db.execute("UPDATE files SET imported_run='r2' WHERE name LIKE 'new%'")
+    db.execute("INSERT INTO meta(key,value) VALUES('last_import','r2')")
+    db.commit()
+    db.close()
+    lib = Library({"output_dir": out})
+    names = [i["name"] for i in lib.page(view="imported", limit=50)["items"]]
+    assert sorted(names) == ["new1.jpg", "new2.jpg"]
+    assert lib.counts()["imported"] == 2
+    assert "imported" in dict(VIEW_GROUPS)["Deduplicate & copy"]
+
+
+def test_config_keeps_device_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "config_dir", lambda: str(tmp_path))
+    want = {"device_id": "\\\\?\\usb#x", "device_name": "Pixel",
+            "device_path": "DCIM", "import_to_source": False,
+            "import_to_library": True}
+    config.save(want)
+    got = config.load()
+    assert {k: got[k] for k in want} == want
+
+
+def test_import_validation_only_asks_for_what_it_uses(tmp_path):
+    lib = tmp_path / "lib"
+    cfg = {"output_dir": str(lib), "source_dir": "", "device_path": "DCIM",
+           "device_id": "x", "import_to_source": False,
+           "import_to_library": True}
+    assert config.validate(cfg, "import") == []
+    errs = config.validate(dict(cfg, import_to_source=True), "import")
+    assert any("Source" in e for e in errs)
+    errs = config.validate(dict(cfg, device_path=""), "import")
+    assert any("device" in e.lower() for e in errs)
+    errs = config.validate(dict(cfg, import_to_library=False), "import")
+    assert any("Into Source" in e or "neither" in e.lower() for e in errs)
+
+
+def test_source_view_leaves_out_files_imported_only_into_the_library(tmp_path):
+    rows = [("in-source.jpg", "2019-07-14 10:00:00", "copy", 1, "a/s.jpg"),
+            ("from-phone.jpg", "2019-07-15 10:00:00", "copy", 1, "a/p.jpg")]
+    out = make_manifest(tmp_path, rows)
+    db = sqlite3.connect(os.path.join(out, ".photo_consolidate.sqlite"))
+    db.execute("UPDATE files SET src='device:Pixel/DCIM/from-phone.jpg' "
+               "WHERE name='from-phone.jpg'")
+    db.commit()
+    db.close()
+    lib = Library({"output_dir": out})
+    names = [i["name"] for i in lib.page(view="source", limit=50)["items"]]
+    assert names == ["in-source.jpg"]
+    assert sorted(i["name"] for i in lib.page(view="library", limit=50)["items"]) \
+        == ["from-phone.jpg", "in-source.jpg"]

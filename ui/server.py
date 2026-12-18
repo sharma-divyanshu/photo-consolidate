@@ -240,6 +240,30 @@ def create_app() -> FastAPI:
         return FileResponse(real, media_type=mt)
 
     # ---- jobs -----------------------------------------------------------
+    # ---- devices (import) ----------------------------------------------
+    # Phones are reached through Windows Portable Devices.  Both calls are
+    # read-only; a device that is locked, unplugged or not trusted comes back
+    # as {"error": ...} with what to do, rather than as a failure.
+    @app.get("/api/devices", dependencies=[Depends(require_token)])
+    def devices():
+        import device_wpd
+        try:
+            return {"devices": device_wpd.list_devices()}
+        except device_wpd.DeviceUnavailable as e:
+            return {"devices": [], "error": str(e)}
+        except Exception as e:
+            return {"devices": [], "error": f"{type(e).__name__}: {e}"}
+
+    @app.get("/api/devices/folders", dependencies=[Depends(require_token)])
+    def device_folders(id: str = "", path: str = "", name: str = ""):
+        import device_wpd
+        try:
+            return {"folders": device_wpd.list_folders(id, path, name)}
+        except device_wpd.DeviceUnavailable as e:
+            return {"folders": [], "error": str(e)}
+        except Exception as e:
+            return {"folders": [], "error": f"{type(e).__name__}: {e}"}
+
     @app.post("/api/job/{action}", dependencies=[Depends(require_token)])
     async def start_job(action: str, request: Request):
         body = {}

@@ -125,6 +125,24 @@ def build_command(action: str, cfg: dict, apply: bool,
         return py + [CONSOLIDATE, "near-dupes", "-o", out, "--progress-json",
                      "--distance", str(cfg.get("distance", 8)),
                      "--workers", str(cfg.get("workers", 2))]
+    if action == "import":
+        cmd = py + [CONSOLIDATE, "import", "-o", out,
+                    "--device-path", cfg.get("device_path", ""),
+                    "--device-name", cfg.get("device_name", ""),
+                    "--progress-json"]
+        if src and cfg.get("import_to_source"):
+            cmd += ["-i", src]
+        if cfg.get("device_id"):
+            cmd += ["--device-id", cfg["device_id"]]
+        if cfg.get("import_to_source"):
+            cmd.append("--to-source")
+        if cfg.get("import_to_library"):
+            cmd.append("--to-library")
+        if not cfg.get("live_pairs", True):
+            cmd.append("--no-live-pairs")
+        if apply:
+            cmd.append("--apply")
+        return cmd
     if action == "classify":
         cmd = py + [CLASSIFY, "-i", out, "--progress-json",
                     "--keep-above", str(cfg.get("keep_above", 0.60)),
@@ -147,7 +165,7 @@ def build_command(action: str, cfg: dict, apply: bool,
 
 # Actions that write.  Anything here needs an explicit apply=True, which the UI
 # only sends after the user has seen the plan.
-WRITES = {"consolidate", "classify"}
+WRITES = {"consolidate", "classify", "import"}
 
 
 class Job:

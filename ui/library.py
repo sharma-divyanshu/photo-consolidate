@@ -71,9 +71,14 @@ LIVE_MEDIA = "kind IN ('picture','video') AND action IS NOT 'missing'"
 # any IN over the leading index column forces the same sort -- sidecars are
 # metadata files with nothing to show in a picture grid anyway.
 VIEWS = {
+    # A file imported only into the library has no file in Source.
     "source":       ("Source",        "kind NOT IN ('other','sidecar') "
-                                      "AND action IS NOT 'missing'", False),
+                                      "AND action IS NOT 'missing' "
+                                      "AND src NOT LIKE 'device:%'", False),
     "library":      ("Deduplicated",  "action='copy' AND copied=1", False),
+    # What the most recent import brought in.  Seeks ix_files_imported.
+    "imported":     ("Imported",      "imported_run=(SELECT value FROM meta "
+                                      "WHERE key='last_import')", False),
     "nonphotos":    ("Non-photos",    "", True),
     "neardupes":    ("Near duplicates", "", False),
     "duplicates":   ("Duplicates",    "action='dup'", False),
@@ -88,7 +93,8 @@ VIEWS = {
 # has still to copy -- and the second is what the classifier decided, including
 # the pile it wants a person to settle.
 VIEW_GROUPS = (
-    ("Deduplicate & copy", ("source", "library", "duplicates", "neardupes",
+    ("Deduplicate & copy", ("source", "library", "imported", "duplicates",
+                            "neardupes",
                             "pending", "other")),
     ("Split non-photos & move", ("nonphotos", "review")),
 )
@@ -124,7 +130,7 @@ COUNT_TTL = 5.0         # seconds; a full count over 450k rows costs ~440ms
 # a folder has to be an index seek.  A folder of dest rows is a range scan
 # ("dir/" <= dest < "dir0", `0` being the byte after `/`) narrowed to direct
 # children; a folder of src rows is a plain equality on `parent`.
-DEST_VIEWS = {"library", "pending"}
+DEST_VIEWS = {"library", "pending", "imported"}
 
 FOLDER_TTL = 30.0       # seconds; the GROUP BY is a scan, unlike the counts
 FOLDER_LIMIT = 5000     # rows the tree can draw before it stops being a tree

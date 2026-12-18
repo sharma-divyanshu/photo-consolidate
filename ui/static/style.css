@@ -213,3 +213,12 @@ body{margin:0;background:var(--bg);color:var(--fg);
 .lb-meta .p{color:#8e99a8;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;
   word-break:break-all;margin-top:4px}
 .lb-meta a{color:var(--accent);cursor:pointer;text-decoration:underline}
+
+/* import: device picker and plan dialog */
+.devlist { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.devlist button { text-align: left; }
+.crumbs { font-size: 12px; opacity: .75; margin-bottom: 6px; }
+.import-targets { margin: 12px 0 4px; display: flex; flex-direction: column; gap: 6px; }
+.import-targets .path { opacity: .7; font-size: 12px; margin-left: 22px; }
+.callout { border-left: 3px solid #d9a400; padding: 6px 10px; margin: 10px 0;
+           background: rgba(217,164,0,.08); font-size: 13px; }

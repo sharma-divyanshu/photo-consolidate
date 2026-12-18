@@ -613,3 +613,23 @@ def test_device_unavailable_says_what_to_do():
     import device_wpd
     msg = str(device_wpd.DeviceUnavailable.for_device("Divya's iPhone"))
     assert "Divya's iPhone" in msg and "unlock" in msg and "Trust" in msg
+
+
+def test_progress_json_reaches_the_app_when_run_as_a_script(tmp_path):
+    """The app runs the command as a script, where photo_consolidate is
+    __main__; the import must speak JSON on that same channel."""
+    import json
+    import subprocess
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "a.jpg", b"a" * 20)
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = subprocess.run(
+        [sys.executable, os.path.join(here, "photo_consolidate.py"), "import",
+         "-o", str(out), "--device-path", str(card), "--device-name", "Phone",
+         "--to-library", "--progress-json"],
+        capture_output=True, text=True, timeout=120)
+    events = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+    done = [e for e in events if e.get("t") == "done"]
+    assert done and done[-1]["on_device"] == 1 and done[-1]["to_check"] == 1
+    assert not [l for l in p.stdout.splitlines()
+                if l.startswith("[import]")], "every line is JSON"

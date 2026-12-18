@@ -27,6 +27,15 @@ DEFAULTS = {
     "move_below": 0.10,
     "label_above": 0.20,
     "frames": 3,
+    # Import from a phone, camera or card.  device_id is the Windows portable
+    # device id; empty means device_path is an ordinary folder (an SD card).
+    # device_name is fixed when the device is chosen, and names the Source
+    # subfolder, so renaming the phone later does not start a second folder.
+    "device_id": "",
+    "device_name": "",
+    "device_path": "",
+    "import_to_source": True,
+    "import_to_library": True,
 }
 
 # Which settings name a directory, and whether it must already exist.
@@ -102,7 +111,16 @@ def validate(cfg: dict, action: str | None = None) -> list[str]:
     errs = []
     everything = action is None
     src, out = cfg.get("source_dir", ""), cfg.get("output_dir", "")
-    check_source = everything or action in NEEDS_SOURCE
+    check_source = everything or action in NEEDS_SOURCE or (
+        action == "import" and cfg.get("import_to_source"))
+
+    if action == "import":
+        if not cfg.get("device_path"):
+            errs.append("Choose a device in Settings first.")
+        elif not cfg.get("device_id") and not os.path.isdir(cfg["device_path"]):
+            errs.append(f"Device folder does not exist: {cfg['device_path']}")
+        if not (cfg.get("import_to_source") or cfg.get("import_to_library")):
+            errs.append("Tick Into Source, Into library, or both.")
 
     if check_source:
         if not src:

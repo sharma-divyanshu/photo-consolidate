@@ -3124,6 +3124,10 @@ def main(argv=None):
         if args.input:
             args.input = os.path.abspath(args.input)
         report_env()
+        # Run as a script this module is __main__, and device_import's
+        # `import photo_consolidate` would load a second copy whose globals
+        # (PROGRESS_JSON above all) were never set.  Hand it this one.
+        sys.modules.setdefault("photo_consolidate", sys.modules[__name__])
         import device_import
         return device_import.main(args)
     if needs_source and not args.input:
