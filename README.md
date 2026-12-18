@@ -15,7 +15,10 @@ date — and, optionally, sifts the screenshots, memes and documents out of it.
 2. **Settings** → pick a **Source** (your backup; it is never written to) and an
    **Output** (a new folder, ideally on a different drive).
 3. **Dedup & consolidate** → read the plan → **Confirm**.
-4. *Optional:* **Split non-photos** → read the plan → **Confirm**. This needs
+4. *Optional, whenever you plug your phone in:* **Import from device** → read
+   the plan → **Import**. Pick the phone (or a camera card) once, in Settings.
+   See [Importing from a phone or camera](#importing-from-a-phone-or-camera).
+5. *Optional:* **Split non-photos** → read the plan → **Confirm**. This needs
    the classifier: `PhotoLibrary.bat --classify`, or
    `pip install -r requirements-classify.txt` (~2.5 GB).
 
@@ -24,6 +27,8 @@ Nothing is written until you confirm. The same from the command line:
 ```
 python photo_consolidate.py run -i E:\PhotoBackup -o D:\Photos           # plan only
 python photo_consolidate.py run -i E:\PhotoBackup -o D:\Photos --apply   # copy
+python photo_consolidate.py import -o D:\Photos --device-path F:\DCIM --to-library            # plan only
+python photo_consolidate.py import -o D:\Photos --device-path F:\DCIM --to-library --apply    # import
 python clean_library.py -i D:\Photos --nonphoto-dir D:\NonPhotos --review-dir D:\Review          # plan only
 python clean_library.py -i D:\Photos --nonphoto-dir D:\NonPhotos --review-dir D:\Review --apply  # move
 ```
@@ -42,8 +47,10 @@ python clean_library.py -i D:\Photos --nonphoto-dir D:\NonPhotos --review-dir D:
    receipts and the like are moved out of the library; anything it is unsure
    about goes to a review folder instead.
 
-What it never does: write to Source, delete anything from Output, overwrite a
-file, or write anything without `--apply` / a confirm click.
+What it never does: write to Source (except to add new files under
+`Source/<device>/` when you import into Source), write to a phone or camera,
+delete anything from Output, overwrite a file, or write anything without
+`--apply` / a confirm click.
 
 ## Which folders each action needs
 
@@ -53,6 +60,7 @@ file, or write anything without `--apply` / a confirm click.
 | Confirm the copy (`apply --apply`) | only while files are left to copy | must already be a library | – |
 | Audit, Near duplicates | not used | must already be a library | – |
 | Split non-photos (`clean_library.py`) | not used | must exist | at least one, to apply |
+| Import from device (`import`) | only for *Into Source* | created if missing | – |
 
 So once the copy is done you can unplug the backup drive and still audit,
 review near-duplicates and split non-photos. An action is only refused over a
@@ -111,7 +119,8 @@ OS folder picker. `--browser` opens a browser tab instead, which keeps the app
 usable if a WebView backend is missing.
 
 **Gallery** lists every picture and video in whichever folder you pick on the
-left. The sidebar is in two sections, one per half of the tool. *Deduplicate &
+left. **Imported** shows what the most recent import from a phone or camera
+brought in. The sidebar is in two sections, one per half of the tool. *Deduplicate &
 copy* is everything that pass knows about: Source, the Deduplicated tree,
 Duplicates (each dropped file against the copy that was kept), Near duplicates,
 **Pending copy/move** — everything a confirm would carry out — and the files
@@ -401,6 +410,66 @@ Files already copied keep the names they have.
 
 Nothing is ever deleted from the output tree — if you remove a photo from the
 source after a run, its copy stays in the library.
+
+## Importing from a phone or camera
+
+This replaces the import step of the Windows Photos app. Plug the phone in, press
+**Import from device**, and every photo and video on it that the library does
+not already have is copied across.
+
+**Choosing the device.** In **Settings → Import from a phone or camera**:
+
+- **Choose phone…** lists the phones and cameras connected over USB. Pick one,
+  then the folder your photos are in — usually `DCIM`.
+- **Use a folder…** is for an SD card or a camera that shows up as a drive.
+
+The device is only ever read. Nothing on it is changed or deleted.
+
+**Where files go.** There are two checkboxes, and you can tick either or both:
+
+- **Into Source** keeps the device's own folders, under
+  `Source/<device name>/`. Nothing already in Source is changed or replaced. If a
+  name is taken by a different file, the new one gets the usual
+  `_a3f9c1` content suffix.
+- **Into the library** files each photo into `YYYY/MM/`, dated exactly as Dedup
+  & consolidate dates it. Live Photo videos go with their stills, and sidecars
+  follow their pictures.
+
+With both ticked, the library records the Source copy as the file's source, so
+a later Dedup & consolidate sees it as already copied and doesn't copy it again.
+
+**What counts as new.** Files are recognised by content, using the same
+fingerprints as the duplicate detection:
+
+- identical bytes,
+- or the same image re-saved with different metadata.
+
+So a photo you already have isn't imported again, even renamed or EXIF-stripped,
+however it reached the library. A photo can't be fingerprinted while it's still
+on the phone, so each one comes across once to be checked.
+
+The manifest keeps a per-device ledger of every file checked. The next import
+only transfers files added since then, so a routine top-up reads a few files
+rather than the whole camera roll. The plan shows how many files are on the
+device, how many were already checked, and how many will be transferred.
+
+**iPhone.** Set **Settings → Photos → Transfer to Mac or PC** to **Keep
+Originals**. On *Automatic* the phone converts photos to JPEG as it sends them.
+Converted photos no longer match the copies you already have, so they'd come
+in again. The phone also has to be unlocked, and you have to tap **Trust** the
+first time.
+
+**Platforms.** Phones are read through Windows Portable Devices, so phone
+import works on Windows only (it needs `comtypes`, which `requirements.txt`
+installs there). A card or camera that mounts as a drive works everywhere.
+
+**If an imported file goes missing.** A file imported only into the library has
+no copy in Source to restore it from. If one is deleted from the library, the
+audit reports it, and the next import from the device brings it back.
+
+Errors during an import are listed in `report_errors.csv` with phase `import`.
+A file that fails to transfer, for example because the phone was unplugged
+mid-file, leaves nothing behind and is tried again on the next import.
 
 ## Sifting out memes, screenshots and documents
 
