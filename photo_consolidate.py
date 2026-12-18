@@ -3124,6 +3124,9 @@ def build_parser():
                    help="name used for Source/<name>/ and the import ledger")
     g.add_argument("--to-source", action="store_true",
                    help="add new files to Source, keeping the device's folders")
+    g.add_argument("--source-subdir", default="",
+                   help="folder inside Source that --to-source copies into "
+                        "(default: Source/<device name>)")
     g.add_argument("--to-library", action="store_true",
                    help="add new files to the library, sorted into YYYY/MM")
     p.add_argument("--version", action="version", version=VERSION)

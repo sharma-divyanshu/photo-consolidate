@@ -864,3 +864,47 @@ def test_the_split_plan_still_shows_what_it_keeps():
     with open(os.path.join(here, "ui", "static", "app.js"), encoding="utf-8") as fh:
         js = fh.read()
     assert 'add("Kept in place", fmtNum(r.kept));' in js
+
+
+# --------------------------------------------------------------------------
+# Into Source goes to a chosen folder inside Source
+# --------------------------------------------------------------------------
+def test_into_source_uses_the_chosen_folder(tmp_path):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    _write(card / "DCIM" / "100APPLE" / "IMG_1.JPG", b"one" * 20)
+    target = src / "Backups" / "Phone backup"
+    os.makedirs(str(src))
+    opts = di.ImportOptions(device_name="Phone", to_source=True,
+                            to_library=False, source_root=str(src),
+                            output_root=str(out), source_subdir=str(target))
+    mf = pc.Manifest(str(out))
+    dev = ds.FolderDevice(str(card), "Phone")
+    di.run_import(mf, dev, opts, di.plan_import(mf, dev, opts), "r")
+    mf.close()
+    assert _read(target / "DCIM" / "100APPLE" / "IMG_1.JPG") == b"one" * 20
+    assert not (src / "Phone").exists()
+
+
+def test_import_folder_must_be_inside_source(tmp_path, capsys):
+    card, src = tmp_path / "card", tmp_path / "src"
+    _write(card / "a.jpg")
+    os.makedirs(str(src))
+    code = _exit_code(_import_argv(card, tmp_path / "out", "--to-source",
+                                   "--source-subdir", str(tmp_path / "elsewhere"),
+                                   src=src))
+    assert code == 2
+    assert "inside Source" in capsys.readouterr().out
+
+
+def test_import_folder_is_created_and_consolidate_copies_nothing_again(tmp_path):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    os.makedirs(str(src))
+    _write(card / "DCIM" / "IMG_20210503_101500.jpg", b"both" * 11)
+    target = src / "Phone backup"
+    assert _exit_code(_import_argv(card, out, "--to-source", "--to-library",
+                                   "--source-subdir", str(target), "--apply",
+                                   src=src)) == 0
+    assert _read(target / "DCIM" / "IMG_20210503_101500.jpg") == b"both" * 11
+    pc.main(["run", "-i", str(src), "-o", str(out), "--apply"])
+    assert os.listdir(str(out / "2021" / "05")) == ["IMG_20210503_101500.jpg"]
+    assert len(_rows(out)) == 1

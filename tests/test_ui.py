@@ -1718,3 +1718,35 @@ def test_source_view_leaves_out_files_imported_only_into_the_library(tmp_path):
     assert names == ["in-source.jpg"]
     assert sorted(i["name"] for i in lib.page(view="library", limit=50)["items"]) \
         == ["from-phone.jpg", "in-source.jpg"]
+
+
+def test_import_command_names_the_import_folder():
+    from ui.jobs import build_command
+    cfg = {"output_dir": "/lib", "source_dir": "/src", "device_path": "DCIM",
+           "device_name": "Pixel", "import_to_source": True,
+           "import_to_library": False, "import_source_dir": "/src/Phone backup"}
+    cmd = build_command("import", cfg, apply=False)
+    i = cmd.index("--source-subdir")
+    assert cmd[i + 1] == "/src/Phone backup"
+    off = build_command("import", dict(cfg, import_to_source=False), apply=False)
+    assert "--source-subdir" not in off
+
+
+def test_import_folder_must_sit_inside_source(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    cfg = {"output_dir": str(tmp_path / "lib"), "source_dir": str(src),
+           "device_path": "DCIM", "device_id": "x", "import_to_source": True,
+           "import_to_library": True,
+           "import_source_dir": str(src / "Phone backup")}
+    assert config.validate(cfg, "import") == []
+    errs = config.validate(dict(cfg, import_source_dir=str(tmp_path / "out")),
+                           "import")
+    assert any("inside Source" in e for e in errs)
+
+
+def test_config_keeps_the_import_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "config_dir", lambda: str(tmp_path))
+    config.save({"import_source_dir": str(tmp_path / "src" / "Phone backup")})
+    assert config.load()["import_source_dir"] == os.path.abspath(
+        str(tmp_path / "src" / "Phone backup"))

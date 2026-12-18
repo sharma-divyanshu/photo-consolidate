@@ -112,8 +112,16 @@ every picture in the library.">Find near-duplicates</button>
       <button class="act ghost" id="btn-pick-device">Choose phone…</button>
       <button class="act ghost" id="btn-pick-card">Use a folder…</button>
     </div>
+    <div class="dir">
+      <label title="A folder inside Source. Into Source copies the device's
+folders here. Empty: Source\&lt;device name&gt;.">Import into</label>
+      <input id="cfg-import_source_dir"
+             placeholder="A folder inside Source (empty: Source\<device name>)">
+      <span class="free"></span>
+      <button class="act ghost" id="btn-pick-import-dir">Browse…</button>
+    </div>
     <label class="check"><input type="checkbox" id="import_to_source">
-      Into Source — keeps the device's own folders, under Source/&lt;device&gt;/</label>
+      Into Source — keeps the device's own folders, in the folder above</label>
     <label class="check"><input type="checkbox" id="import_to_library">
       Into the library — sorted into year and month folders</label>
 

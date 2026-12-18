@@ -42,6 +42,9 @@ class ImportOptions:
     source_root: str | None
     output_root: str
     live_pairs: bool = True
+    # Where Into Source puts files: a folder inside Source.  None means
+    # Source/<device name>/.
+    source_subdir: str | None = None
 
 
 @dataclass
@@ -284,9 +287,9 @@ def place_in_source(tmp_path: str, f: DeviceFile, opts: ImportOptions,
     name = safe_name(name)
     if stem_hint:
         name = stem_hint + os.path.splitext(name)[1]
-    target = os.path.join(opts.source_root,
-                          pc.sanitize_component(opts.device_name, "device"),
-                          *_clean_parts(d), name)
+    base = opts.source_subdir or os.path.join(
+        opts.source_root, pc.sanitize_component(opts.device_name, "device"))
+    target = os.path.join(base, *_clean_parts(d), name)
     target, there = _free_path(target, sha256)
     if not there:
         os.makedirs(pc.lp(os.path.dirname(target)), exist_ok=True)
@@ -608,11 +611,22 @@ def _validate(args) -> ImportOptions:
         if not os.path.isdir(pc.lp(args.input)):
             _fail(f"Source folder does not exist: {args.input}")
         pc.validate_roots(args)
+        if args.source_subdir:
+            args.source_subdir = os.path.abspath(args.source_subdir)
+            s = os.path.normcase(os.path.realpath(args.input))
+            t = os.path.normcase(os.path.realpath(args.source_subdir))
+            # Inside, not beside: a later consolidate only recognises the
+            # imported files as already copied if it finds them in Source.
+            if not t.startswith(s + os.sep):
+                _fail(f"the import folder must be inside Source: "
+                      f"{args.source_subdir} is not inside {args.input}")
     return ImportOptions(device_name=name, to_source=args.to_source,
                          to_library=args.to_library,
                          source_root=args.input if args.to_source else None,
                          output_root=args.output,
-                         live_pairs=not args.no_live_pairs)
+                         live_pairs=not args.no_live_pairs,
+                         source_subdir=(args.source_subdir or None)
+                         if args.to_source else None)
 
 
 def main(args) -> int:

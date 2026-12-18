@@ -48,7 +48,7 @@ python clean_library.py -i D:\Photos --nonphoto-dir D:\NonPhotos --review-dir D:
    about goes to a review folder instead.
 
 What it never does: write to Source (except to add new files under
-`Source/<device>/` when you import into Source), write to a phone or camera,
+the Import into folder when you import into Source), write to a phone or camera,
 delete anything from Output, overwrite a file, or write anything without
 `--apply` / a confirm click.
 
@@ -427,8 +427,9 @@ The device is only ever read. Nothing on it is changed or deleted.
 
 **Where files go.** There are two checkboxes, and you can tick either or both:
 
-- **Into Source** keeps the device's own folders, under
-  `Source/<device name>/`. Nothing already in Source is changed or replaced. If a
+- **Into Source** keeps the device's own folders, inside the **Import into**
+  folder you set in Settings (it must be inside Source; left empty, it is
+  `Source/<device name>/`). Nothing already in Source is changed or replaced. If a
   name is taken by a different file, the new one gets the usual
   `_a3f9c1` content suffix.
 - **Into the library** files each photo into `YYYY/MM/`, dated exactly as Dedup

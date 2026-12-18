@@ -1376,6 +1376,7 @@ async function loadConfig() {
   BOOLS.forEach((k) => $(`#${k}`).checked = !!c[k]);
   deviceCfg = { device_id: c.device_id || "", device_name: c.device_name || "",
                 device_path: c.device_path || "" };
+  $("#cfg-import_source_dir").value = c.import_source_dir || "";
   paintDevice();
   markPickerAvailability();
   renderErrors(data.errors);
@@ -1408,7 +1409,7 @@ async function pickFolder(key) {
 
 function markPickerAvailability() {
   if (hasPicker()) return;
-  $$("#dirs button").forEach((b) => {
+  $$("#dirs button, #btn-pick-import-dir").forEach((b) => {
     b.textContent = "Paste path";
     b.title = "The native folder picker is only available in the desktop "
             + "window. Type or paste the full path here.";
@@ -1428,6 +1429,7 @@ $("#save").onclick = async () => {
   NUMS.forEach((k) => body[k] = parseFloat($(`#${k}`).value));
   BOOLS.forEach((k) => body[k] = $(`#${k}`).checked);
   Object.assign(body, deviceCfg);
+  body.import_source_dir = $("#cfg-import_source_dir").value.trim();
   try {
     const data = await api("/api/config", { method: "POST", body: JSON.stringify(body) });
     renderErrors(data.errors);
@@ -1479,6 +1481,7 @@ function setDevice(id, name, path) {
 }
 
 $("#btn-pick-device").onclick = () => pickDevice();
+$("#btn-pick-import-dir").onclick = () => pickFolder("import_source_dir");
 
 async function pickDevice() {
   showModal("Choose a phone or camera", `<p class="hint">Looking for devices…</p>`,
@@ -1577,8 +1580,9 @@ async function showImportPlan(r) {
     <div class="import-targets">
       <label class="check"><input type="checkbox" id="imp-src" ${
         cfg.import_to_source ? "checked" : ""}> Into Source</label>
-      <div class="path">${escapeHtml(cfg.source_dir || "(no Source folder set)")}${
-        cfg.source_dir ? "\\" + escapeHtml(cfg.device_name || "") + "\\…" : ""}</div>
+      <div class="path">${escapeHtml(cfg.import_source_dir
+        || (cfg.source_dir ? `${cfg.source_dir}\\${cfg.device_name || ""}`
+                           : "(no Source folder set)"))}\\…</div>
       <label class="check"><input type="checkbox" id="imp-lib" ${
         cfg.import_to_library ? "checked" : ""}> Into the library</label>
       <div class="path">${escapeHtml(cfg.output_dir || "")}\\YYYY\\MM\\…</div>

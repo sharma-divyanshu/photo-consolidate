@@ -132,6 +132,8 @@ def build_command(action: str, cfg: dict, apply: bool,
                     "--progress-json"]
         if src and cfg.get("import_to_source"):
             cmd += ["-i", src]
+            if cfg.get("import_source_dir"):
+                cmd += ["--source-subdir", cfg["import_source_dir"]]
         if cfg.get("device_id"):
             cmd += ["--device-id", cfg["device_id"]]
         if cfg.get("import_to_source"):

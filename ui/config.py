@@ -36,6 +36,9 @@ DEFAULTS = {
     "device_path": "",
     "import_to_source": True,
     "import_to_library": True,
+    # The folder inside Source that "Into Source" copies into.  Empty means
+    # Source/<device name>/.
+    "import_source_dir": "",
 }
 
 # Which settings name a directory, and whether it must already exist.
@@ -79,7 +82,7 @@ def load() -> dict:
 def save(cfg: dict) -> dict:
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in cfg.items() if k in DEFAULTS})
-    for k in DIR_KEYS:
+    for k in DIR_KEYS + ("import_source_dir",):
         if merged[k]:
             merged[k] = os.path.abspath(os.path.expanduser(str(merged[k])))
     tmp = config_path() + ".tmp"
@@ -121,6 +124,12 @@ def validate(cfg: dict, action: str | None = None) -> list[str]:
             errs.append(f"Device folder does not exist: {cfg['device_path']}")
         if not (cfg.get("import_to_source") or cfg.get("import_to_library")):
             errs.append("Tick Into Source, Into library, or both.")
+        sub = cfg.get("import_source_dir")
+        if cfg.get("import_to_source") and sub and src:
+            s = os.path.normcase(os.path.realpath(src))
+            t = os.path.normcase(os.path.realpath(sub))
+            if not t.startswith(s + os.sep):
+                errs.append(f"The import folder must be inside Source: {sub}")
 
     if check_source:
         if not src:
