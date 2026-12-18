@@ -12,6 +12,16 @@ from dataclasses import dataclass
 from typing import BinaryIO, Iterator
 
 
+class DeviceUnavailable(Exception):
+    """The device cannot be reached, with what the person can do about it."""
+
+    @classmethod
+    def for_device(cls, name: str, detail: str = ""):
+        msg = (f"Can't reach {name or 'the device'}. Connect it, unlock it, and "
+               f"on an iPhone tap \"Trust\" when it asks about this computer.")
+        return cls(msg + (f" ({detail})" if detail else ""))
+
+
 @dataclass(frozen=True)
 class DeviceFile:
     object_id: str       # how the device addresses it (a path, or a WPD id)

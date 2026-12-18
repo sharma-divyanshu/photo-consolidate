@@ -2446,6 +2446,9 @@ def _copy_rows(mf: Manifest, args, rows, made, desc="copy"):
     passes = 2 if args.verify else 1
 
     def work(r, tick):
+        if is_device_src(r["src"]):
+            # Its only copy is the library one; there is nothing to copy from.
+            return r["id"], None, None, "imported from a device: no source to copy"
         dst = os.path.join(args.output, r["dest"].replace("/", os.sep))
         d = os.path.dirname(dst)
         if d not in made:
@@ -2528,14 +2531,27 @@ def _promote_failed_keepers(mf: Manifest, args):
         # turn only retries the same two failures until the rounds run out.
         members = mf.db.execute(
             "SELECT id,src,name,ext,ts,size,width,height,exif_count,sha256,"
-            "dup_tier FROM files WHERE action='dup' AND dup_of=? AND excluded=0 "
+            "dup_tier,copied,dest FROM files WHERE action='dup' AND dup_of=? "
+            "AND excluded=0 "
             "AND id NOT IN (SELECT file_id FROM errors WHERE phase='apply' "
             "AND file_id IS NOT NULL)",
             (k["id"],)).fetchall()
         if not members:
             continue
         members = sorted(members, key=keeper_rank)
-        new_keeper = members[0]
+        # A member already in the library (one imported from a device) is the
+        # best possible replacement: the content is there, under its own name.
+        in_library = [m for m in members if m["copied"] and m["dest"]]
+        new_keeper = in_library[0] if in_library else members[0]
+        if in_library:
+            mf.db.execute("UPDATE files SET action='copy',dup_of=NULL,"
+                          "dup_tier=NULL WHERE id=?", (new_keeper["id"],))
+            mf.db.execute("UPDATE files SET dup_of=? WHERE action='dup' "
+                          "AND dup_of=?", (new_keeper["id"], k["id"]))
+            mf.db.execute("UPDATE files SET action='dup',dup_of=?,dup_tier=?,"
+                          "dest=NULL WHERE id=?",
+                          (new_keeper["id"], new_keeper["dup_tier"], k["id"]))
+            continue
         # The failed keeper never wrote its file, so the name it was holding
         # is free again -- and is usually the very one its replacement wants.
         held = taken.get(k["dest"].lower())
@@ -2802,8 +2818,12 @@ def phase_audit(mf: Manifest, args, check_disk=True):
         # copy that can never run.  Instead it is reported, marked gone, and
         # struck from the import ledger -- so importing from the device again
         # does bring it back rather than skipping it as already checked.
-        from_device = [r for r in missing_on_disk + wrong_size
-                       if is_device_src(r["src"])]
+        # A device file that is still there but a different size has been
+        # edited or replaced in place.  It stays tracked -- releasing it would
+        # leave a real file in the library that nothing knows about -- and is
+        # only reported.
+        from_device = [r for r in missing_on_disk if is_device_src(r["src"])]
+        changed_device = [r for r in wrong_size if is_device_src(r["src"])]
         missing_on_disk = [r for r in missing_on_disk
                            if not is_device_src(r["src"])]
         wrong_size = [r for r in wrong_size if not is_device_src(r["src"])]
@@ -2811,6 +2831,8 @@ def phase_audit(mf: Manifest, args, check_disk=True):
         add("recorded as copied but wrong size on disk", wrong_size)
         add("imported from a device and missing from the library - "
             "import from the device again to restore it", from_device)
+        add("imported from a device and changed in the library since "
+            "(edited or replaced?) - check it", changed_device)
         for r in from_device:
             # and gives up its name, which the restored copy will want
             db.execute("UPDATE files SET action='missing',copied=0,verified=0,"

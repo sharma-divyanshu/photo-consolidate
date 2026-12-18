@@ -15,7 +15,7 @@ import ctypes
 import sys
 from datetime import datetime, timedelta, timezone
 
-from device_source import DeviceFile
+from device_source import DeviceFile, DeviceUnavailable  # noqa: F401
 
 DEVICE_OBJECT_ID = "DEVICE"
 STGM_READ = 0
@@ -30,16 +30,6 @@ _FOLDER = "{27E2E392-A111-48E0-AB0C-E17705A05F85}"
 _FUNCTIONAL = "{99ED0160-17FF-4C44-9D98-1D7A6F941921}"   # a storage (SD, internal)
 _VT_DATE, _VT_FILETIME = 7, 64
 _OLE_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
-
-
-class DeviceUnavailable(Exception):
-    """The device cannot be reached, with what the person can do about it."""
-
-    @classmethod
-    def for_device(cls, name: str, detail: str = ""):
-        msg = (f"Can't reach {name or 'the device'}. Connect it, unlock it, and "
-               f"on an iPhone tap \"Trust\" when it asks about this computer.")
-        return cls(msg + (f" ({detail})" if detail else ""))
 
 
 _api = None
@@ -235,6 +225,18 @@ class _Reader:
 
     def __init__(self, stream):
         self.stream = stream
+        # What the stream itself says it will deliver.  The importer rejects a
+        # transfer that ends short of this; a phone converting on the fly can
+        # differ from the size it listed, and the stream is the one sending.
+        self.expected_size = None
+        try:
+            st = stream.Stat(1)                 # STATFLAG_NONAME
+            if isinstance(st, (tuple, list)):
+                st = st[0]
+            size = int(st.cbSize)
+            self.expected_size = size or None
+        except Exception:
+            pass
 
     def read(self, n: int = -1) -> bytes:
         n = READ_CHUNK if n is None or n < 0 else n

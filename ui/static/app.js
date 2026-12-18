@@ -1269,10 +1269,15 @@ function planHtml(action, r, done) {
       add("Already checked on an earlier import", fmtNum(r.already_checked));
       add("To transfer and check", `${fmtNum(r.to_check)} (${
         fmtBytes(r.bytes_to_check)})`, true);
+      if (r.free_output != null) add("Free on the library drive",
+                                     fmtBytes(r.free_output));
+      if (r.free_source != null) add("Free on the Source drive",
+                                     fmtBytes(r.free_source));
     }
     return `<div class="stats">${rows.join("")}</div>`;
   }
   if (action === "classify") {
+    add("Kept in place", fmtNum(r.kept));
     add("Needs review", fmtNum(r.review), true);
     add("Moved as non-photo", fmtNum(r.moved), true);
     add("Total classified", fmtNum(r.total));

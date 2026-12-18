@@ -15,15 +15,19 @@ Like every other command, nothing is written without --apply.
 """
 from __future__ import annotations
 
+import csv
+import dataclasses
 import hashlib
 import os
 import shutil
+import signal
 import sys
+import threading
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 
 import photo_consolidate as pc
-from device_source import DeviceFile, open_device
+from device_source import DeviceFile, DeviceUnavailable, open_device
 
 # What an import carries.  Everything else on a device (app data, documents)
 # is left where it is.
@@ -69,7 +73,37 @@ def plan_import(mf, device, opts: ImportOptions) -> ImportPlan:
 
 
 TMP_DIRNAME = ".import_tmp"
-LEDGER_COMMIT_EVERY = 200
+
+# Set by Cancel.  The run finishes the file in hand and stops before the next,
+# so nothing is left half-placed: the UI's Cancel is a CTRL_BREAK, which would
+# otherwise end the process wherever it stood.
+STOP = threading.Event()
+
+
+def request_stop(*_):
+    STOP.set()
+
+
+def _install_stop_handlers():
+    for name in ("SIGBREAK", "SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, request_stop)
+            except (ValueError, OSError):
+                pass            # not the main thread (tests); Cancel still works
+
+
+def safe_name(name: str) -> str:
+    """A file name Windows accepts, that keeps its extension.  Truncating a
+    long name whole would cut the extension off, and a photo without one is
+    not a photo to anything that reads the library afterwards."""
+    stem, ext = os.path.splitext(name)
+    ext = pc.sanitize_component(ext, "") if ext else ""
+    if ext and not ext.startswith("."):
+        ext = ""
+    stem = pc.sanitize_component(stem, "unnamed")[:120 - len(ext)]
+    return stem + ext
 
 
 def _clear_staging(tmp_dir: str):
@@ -98,7 +132,7 @@ def transfer(device, f: DeviceFile, tmp_dir: str) -> tuple[str, str]:
     """
     # One folder per file, so the staged copy keeps its own name: a date is
     # read from the file name when there is no better one.
-    base = pc.sanitize_component(f.rel_path.rsplit("/", 1)[-1], "unnamed")
+    base = safe_name(f.rel_path.rsplit("/", 1)[-1])
     holder = os.path.join(tmp_dir, pc.hash6(f.persistent_id))
     os.makedirs(pc.lp(holder), exist_ok=True)
     path = os.path.join(holder, base)
@@ -106,14 +140,21 @@ def transfer(device, f: DeviceFile, tmp_dir: str) -> tuple[str, str]:
     h = hashlib.sha256()
     try:
         with device.open(f) as fi, open(pc.lp(part), "wb") as fo:
+            # The stream's own length when it knows it; else what the walk said.
+            expected = getattr(fi, "expected_size", None) or f.size
+            got = 0
             while True:
                 b = fi.read(pc.CHUNK)
                 if not b:
                     break
                 h.update(b)
                 fo.write(b)
+                got += len(b)
             fo.flush()
             os.fsync(fo.fileno())
+        if got < expected:
+            # A stream that stops early looks exactly like one that finished.
+            raise OSError(f"transfer ended early: {got:,} of {expected:,} bytes")
         try:
             os.utime(pc.lp(part), (f.mtime, f.mtime))
         except (OSError, ValueError, OverflowError):
@@ -240,7 +281,7 @@ def place_in_source(tmp_path: str, f: DeviceFile, opts: ImportOptions,
                     sha256: str, stem_hint: str | None = None) -> str:
     """Copy into Source/<device>/<path on device>; -> the path written."""
     d, name = _split(f.rel_path)
-    name = pc.sanitize_component(name, "unnamed")
+    name = safe_name(name)
     if stem_hint:
         name = stem_hint + os.path.splitext(name)[1]
     target = os.path.join(opts.source_root,
@@ -310,7 +351,7 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
                      src_path: str | None) -> int | None:
     """Date the file, file it into YYYY/MM, and record it; -> files.id."""
     d, name = _split(f.rel_path)
-    name = pc.sanitize_component(name, "unnamed")
+    name = safe_name(name)
     ext = os.path.splitext(name)[1].lower()
     kind = pc.classify(name)
     taken = _taken(mf, ctx)
@@ -335,7 +376,7 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
         base = os.path.splitext(parent_dest)[0]
         rel = base + os.path.splitext(name)[1]
         i = 1
-        while rel.lower() in taken:
+        while rel.lower() in taken or _on_disk(opts, rel):
             i += 1
             rel = f"{base}_{sha256[:6]}" + (f"_{i}" if i > 2 else "") \
                 + os.path.splitext(name)[1]
@@ -364,21 +405,68 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
                                 pc.sanitize_component(opts.device_name, "device")]
                                + (_clean_parts(d) or ["_root"]))
         stem = os.path.splitext(name)[0]
-        rel = pc._place(taken, rel_dir, stem, os.path.splitext(name)[1],
-                        opts.output_root, mf,
-                        {"id": None, "src": src, "sha256": sha256})
+        for _ in range(pc.MAX_PLACE_ATTEMPTS):
+            rel = pc._place(taken, rel_dir, stem, os.path.splitext(name)[1],
+                            opts.output_root, mf,
+                            {"id": None, "src": src, "sha256": sha256})
+            there = _on_disk(opts, rel)
+            if there is None or there == sha256:
+                break
+            # Something the manifest does not know is sitting on that name --
+            # a cancelled run's leftover, a file dropped in by hand.  It is
+            # never overwritten: claim the name for it and pick another.
+            taken[rel.lower()] = (there, None, None)
+        else:
+            raise RuntimeError(f"no free library name for {f.rel_path}")
         payload = pc.payload_hash_file(tmp_path, ext) if kind == "picture" else None
         action = "copy"
 
     dst = os.path.join(opts.output_root, rel.replace("/", os.sep))
     os.makedirs(pc.lp(os.path.dirname(dst)), exist_ok=True)
-    if os.path.exists(pc.lp(dst)):
-        raise RuntimeError(f"library path already exists: {rel}")
-    if pc.copy_and_hash(tmp_path, dst) != sha256:
+    adopted = os.path.exists(pc.lp(dst))
+    if adopted:
+        # Only reached for byte-identical content (checked above): the file is
+        # already here, untracked; record it rather than write it twice.
+        if _on_disk(opts, rel) != sha256:
+            raise RuntimeError(f"library path already exists: {rel}")
+    elif pc.copy_and_hash(tmp_path, dst) != sha256:
         os.remove(pc.lp(dst))
         raise OSError(f"copy into the library did not verify: {rel}")
     partial = pc.partial_hash_file(tmp_path, f.size)
-    cur = mf.db.execute(
+    try:
+        cur = _insert_row(mf, src, parent, name, ext, size, mtime, kind, ts,
+                          ts_source, note, w, h, exif_count, duration, partial,
+                          sha256, payload, pkey, action, rel, run_id)
+    except BaseException:
+        if not adopted:
+            try:
+                os.remove(pc.lp(dst))   # never leave a file with no row
+            except OSError:
+                pass
+        raise
+    fid = cur.lastrowid
+    taken[rel.lower()] = (sha256, src, fid)
+    if kind == "picture":
+        ctx.setdefault("stills", {})[key] = ts
+        ctx.setdefault("lib_parents", {})[key] = rel
+    return fid
+
+
+def _on_disk(opts, rel: str):
+    """SHA-256 of whatever is at this library path, or None if nothing is."""
+    full = os.path.join(opts.output_root, rel.replace("/", os.sep))
+    if not os.path.exists(pc.lp(full)):
+        return None
+    try:
+        return pc.sha256_file(full)
+    except OSError:
+        return "unreadable"
+
+
+def _insert_row(mf, src, parent, name, ext, size, mtime, kind, ts, ts_source,
+                note, w, h, exif_count, duration, partial, sha256, payload,
+                pkey, action, rel, run_id):
+    return mf.db.execute(
         "INSERT INTO files(src,parent,name,ext,size,mtime,kind,meta_done,ts,"
         "ts_source,ts_note,width,height,exif_count,duration,partial,sha256,"
         "payload,pkey,action,dest,copied,verified,imported_run) "
@@ -386,12 +474,6 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
         (src, parent, name, ext, size, mtime, kind, ts, ts_source, note, w, h,
          exif_count, duration, partial, sha256, payload, pkey, action, rel,
          run_id))
-    fid = cur.lastrowid
-    taken[rel.lower()] = (sha256, src, fid)
-    if kind == "picture":
-        ctx.setdefault("stills", {})[key] = ts
-        ctx.setdefault("lib_parents", {})[key] = rel
-    return fid
 
 
 def place_new(mf, device, opts, f: DeviceFile, tmp_path: str, sha256: str,
@@ -418,6 +500,9 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
     tmp_dir = os.path.join(opts.output_root, TMP_DIRNAME)
     os.makedirs(pc.lp(tmp_dir), exist_ok=True)
     _clear_staging(tmp_dir)
+    # This run's errors are the ones worth reporting; an earlier import's are
+    # either fixed by now or about to be found again.
+    mf.db.execute("DELETE FROM errors WHERE phase='import'")
     res = {"new": 0, "known": 0, "errors": 0}
     ctx: dict = {}
     try:
@@ -426,21 +511,35 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
         order = {"picture": 0, "video": 1, "sidecar": 2}
         todo = sorted(plan.to_check, key=lambda f: (
             order.get(pc.classify(f.rel_path), 3), f.rel_path))
-        for i, f in enumerate(pc.progress(todo,
-                                          total=len(plan.to_check),
-                                          desc="import"), 1):
+        for f in pc.progress(todo, total=len(plan.to_check), desc="import"):
+            if STOP.is_set():
+                res["stopped"] = True
+                pc.log("[import] cancelled - stopping before the next file")
+                break
             tmp = None
             try:
                 tmp, sha = transfer(device, f, tmp_dir)
-                known = find_known(mf, tmp, f.size, sha, opts.output_root)
+                # What arrived, not what the device claimed: the audit checks
+                # the library copy against this.
+                got = dataclasses.replace(f, size=os.path.getsize(pc.lp(tmp)))
+                known = find_known(mf, tmp, got.size, sha, opts.output_root)
                 if known is not None:
                     note_known(mf, ctx, f, known)
                     _ledger(mf, opts, f, sha, "known", known)
                     res["known"] += 1
                 else:
-                    fid = place_new(mf, device, opts, f, tmp, sha, run_id, ctx)
+                    fid = place_new(mf, device, opts, got, tmp, sha, run_id, ctx)
                     _ledger(mf, opts, f, sha, "new", fid)
                     res["new"] += 1
+                    # A placed file and its row land together: a process ended
+                    # after this point leaves nothing in the library untracked.
+                    mf.commit()
+            except DeviceUnavailable as e:
+                res["errors"] += 1
+                res["stopped"] = True
+                mf.error(None, "import", f.rel_path, str(e))
+                pc.log(f"[import] {e} - stopping; import again to carry on.")
+                break
             except Exception as e:
                 res["errors"] += 1
                 mf.error(None, "import", f.rel_path, f"{type(e).__name__}: {e}")
@@ -450,16 +549,43 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
                         os.remove(pc.lp(tmp))
                     except OSError:
                         pass
-            if i % LEDGER_COMMIT_EVERY == 0:
-                mf.commit()
     finally:
         if res["new"] and opts.to_library:
             mf.set("last_import", run_id)
         mf.commit()
         _clear_staging(tmp_dir)
+        _write_errors(mf, opts.output_root)
     pc.log(f"[import] {res['new']:,} new, {res['known']:,} already in the "
            f"library, {res['errors']:,} errors")
     return res
+
+
+def _write_errors(mf, output_root: str):
+    """report_errors.csv, the same file and columns the other phases write."""
+    path = os.path.join(output_root, "report_errors.csv")
+    try:
+        with open(pc.lp(path), "w", newline="", encoding="utf-8-sig") as fh:
+            c = csv.writer(fh)
+            c.writerow(["phase", "path", "message"])
+            for r in mf.db.execute(
+                    "SELECT e.phase, COALESCE(NULLIF(e.path,''), f.src), e.message "
+                    "FROM errors e LEFT JOIN files f ON f.id = e.file_id "
+                    "ORDER BY e.phase"):
+                c.writerow(list(r))
+    except OSError as e:
+        pc.log(f"[import] could not write report_errors.csv: {e}")
+
+
+def _free(path: str | None):
+    if not path:
+        return None
+    try:
+        p = path
+        while p and not os.path.isdir(pc.lp(p)):
+            p = os.path.dirname(p)
+        return shutil.disk_usage(pc.lp(p or path)).free
+    except OSError:
+        return None
 
 
 def _fail(msg: str):
@@ -494,13 +620,30 @@ def main(args) -> int:
     device = open_device(args.device_id, args.device_path, opts.device_name)
     mf = pc.Manifest(args.output)
     try:
-        plan = plan_import(mf, device, opts)
+        try:
+            plan = plan_import(mf, device, opts)
+        except DeviceUnavailable as e:
+            _fail(str(e))
         pc.log(f"[import] {plan.on_device:,} files on {opts.device_name}, "
                f"{plan.already_checked:,} already checked, "
                f"{len(plan.to_check):,} to transfer and check "
                f"({plan.bytes_to_check / 2**30:.2f} GiB)")
         result = {"new": 0, "known": 0, "errors": 0}
+        free_out = _free(args.output)
+        free_src = _free(opts.source_root) if opts.to_source else None
+        # Every file is written to staging and then into the library, both on
+        # the library's drive, so it needs room for two copies at once.
+        need_out = plan.bytes_to_check * (2 if opts.to_library else 1)
         if args.apply and plan.to_check:
+            if free_out is not None and free_out < need_out:
+                _fail(f"not enough free space on the library drive: "
+                      f"{free_out / 2**30:.2f} GiB free, about "
+                      f"{need_out / 2**30:.2f} GiB needed.")
+            if free_src is not None and free_src < plan.bytes_to_check:
+                _fail(f"not enough free space on the Source drive: "
+                      f"{free_src / 2**30:.2f} GiB free, about "
+                      f"{plan.bytes_to_check / 2**30:.2f} GiB needed.")
+            _install_stop_handlers()
             run_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
             result = run_import(mf, device, opts, plan, run_id)
         elif not args.apply:
@@ -513,5 +656,6 @@ def main(args) -> int:
                  "on_device": plan.on_device,
                  "already_checked": plan.already_checked,
                  "to_check": len(plan.to_check),
-                 "bytes_to_check": plan.bytes_to_check, **result})
+                 "bytes_to_check": plan.bytes_to_check,
+                 "free_output": free_out, "free_source": free_src, **result})
     return 1 if result["errors"] else 0

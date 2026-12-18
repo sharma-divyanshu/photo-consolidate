@@ -633,3 +633,234 @@ def test_progress_json_reaches_the_app_when_run_as_a_script(tmp_path):
     assert done and done[-1]["on_device"] == 1 and done[-1]["to_check"] == 1
     assert not [l for l in p.stdout.splitlines()
                 if l.startswith("[import]")], "every line is JSON"
+
+
+# --------------------------------------------------------------------------
+# Final review fixes
+# --------------------------------------------------------------------------
+def _manifest_path(out):
+    return os.path.join(str(out), pc.MANIFEST_NAME)
+
+
+def test_each_placed_file_is_committed_before_the_next_transfer(tmp_path):
+    """Cancel terminates the process, so nothing after a placement may be
+    left for a later commit: a library file with no row is a file the next
+    consolidate can overwrite."""
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "IMG_20210503_000001.jpg", b"1" * 30)
+    _write(card / "IMG_20210503_000002.jpg", b"2" * 31)
+    seen = []
+
+    class Peek(ds.FolderDevice):
+        def open(self, f):
+            if f.rel_path.endswith("2.jpg"):
+                db = sqlite3.connect(_manifest_path(out))
+                seen.append(db.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+                db.close()
+            return super().open(f)
+
+    _apply(Peek(str(card), "Phone"), out)
+    assert seen == [1]
+
+
+def test_an_untracked_file_in_the_way_is_never_overwritten(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    stray = _write(out / "2021" / "05" / "IMG_20210503_000000.jpg", b"mine" * 9)
+    _write(card / "IMG_20210503_000000.jpg", b"phone" * 9)
+    res = _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert (res["new"], res["errors"]) == (1, 0)
+    assert _read(stray) == b"mine" * 9
+    (row,) = _rows(out)
+    assert row["dest"] != "2021/05/IMG_20210503_000000.jpg"
+    assert _read(os.path.join(str(out), row["dest"])) == b"phone" * 9
+
+
+def test_an_identical_untracked_file_is_adopted(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(out / "2021" / "05" / "IMG_20210503_000000.jpg", b"same" * 9)
+    _write(card / "IMG_20210503_000000.jpg", b"same" * 9)
+    res = _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert (res["new"], res["errors"]) == (1, 0)
+    (row,) = _rows(out)
+    assert row["dest"] == "2021/05/IMG_20210503_000000.jpg"
+    assert os.listdir(str(out / "2021" / "05")) == ["IMG_20210503_000000.jpg"]
+
+
+def test_cancel_stops_at_the_next_file(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for n in "abc":
+        _write(card / f"{n}.jpg", n.encode() * 30)
+
+    class StopAfterFirst(CountingDevice):
+        def open(self, f):
+            fh = super().open(f)
+            di.request_stop()           # what Cancel's signal handler does
+            return fh
+
+    dev = StopAfterFirst(str(card), "Phone")
+    try:
+        res = _apply(dev, out)
+    finally:
+        di.STOP.clear()
+    assert dev.opens == 1 and res["new"] == 1 and res.get("stopped")
+    mf = pc.Manifest(str(out))
+    n = mf.db.execute("SELECT COUNT(*) FROM imported").fetchone()[0]
+    mf.close()
+    assert n == 1
+
+
+class LyingSizeDevice(ds.FolderDevice):
+    def walk(self):
+        for f in super().walk():
+            yield ds.DeviceFile(f.object_id, f.persistent_id, f.rel_path,
+                                f.size - 7, f.mtime)   # sends more
+
+
+def test_size_recorded_is_the_bytes_received(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "IMG_20210503_000000.jpg", b"z" * 40)
+    _apply(LyingSizeDevice(str(card), "Phone"), out)
+    (row,) = _rows(out)
+    assert row["size"] == 40
+    assert _exit_code(["audit", "-o", str(out)]) == 0
+
+
+def test_audit_reports_an_edited_device_file_but_keeps_tracking_it(tmp_path):
+    out = _library_only(tmp_path, {"IMG_20210503_101500.jpg": b"orig" * 9})
+    lib_file = out / "2021" / "05" / "IMG_20210503_101500.jpg"
+    _write(lib_file, b"rotated in place" * 5)
+    assert _exit_code(["audit", "-o", str(out)]) == 1
+    (row,) = _rows(out)
+    assert (row["action"], row["copied"], row["dest"]) == \
+        ("copy", 1, "2021/05/IMG_20210503_101500.jpg")
+    mf = pc.Manifest(str(out))
+    n = mf.db.execute("SELECT COUNT(*) FROM imported").fetchone()[0]
+    mf.close()
+    assert n == 1, "still checked: the next import must not bring it in again"
+
+
+class ShortStreamDevice(ds.FolderDevice):
+    def open(self, f):
+        fh = super().open(f)
+        data = fh.read(100)
+        fh.close()
+        import io
+        return io.BytesIO(data)
+
+
+def test_a_stream_that_ends_early_is_not_a_finished_file(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "IMG_20210503_000000.jpg", b"q" * 1000)
+    res = _apply(ShortStreamDevice(str(card), "Phone"), out)
+    assert (res["new"], res["errors"]) == (0, 1)
+    assert _rows(out) == []
+    assert not (out / "2021").exists()
+    mf = pc.Manifest(str(out))
+    n = mf.db.execute("SELECT COUNT(*) FROM imported").fetchone()[0]
+    mf.close()
+    assert n == 0, "the next import tries it again"
+
+
+def test_import_errors_are_reported_and_then_cleared(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "a.jpg", b"a" * 30)
+    _apply(FlakyDevice(str(card), "Phone", bad="a.jpg"), out)
+    with open(str(out / "report_errors.csv"), encoding="utf-8-sig") as fh:
+        assert "a.jpg" in fh.read()
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    mf = pc.Manifest(str(out))
+    n = mf.db.execute("SELECT COUNT(*) FROM errors WHERE phase='import'"
+                      ).fetchone()[0]
+    mf.close()
+    assert n == 0
+
+
+def test_long_names_keep_their_extension_and_kind(tmp_path):
+    card, out, src = tmp_path / "card", tmp_path / "out", tmp_path / "src"
+    os.makedirs(str(src))
+    _write(card / "f.jpg", b"L" * 40)
+    long_stem = "L" * 200
+    _apply(RenamedDevice(str(card), "Phone", {"f.jpg": f"DCIM/{long_stem}.jpg"}),
+           out, src=src)
+    (row,) = _rows(out)
+    assert (row["ext"], row["kind"]) == (".jpg", "picture")
+    assert row["dest"].endswith(".jpg") and row["src"].endswith(".jpg")
+
+
+def test_an_imported_copy_is_promoted_in_place_not_recopied(tmp_path):
+    """A device row that lost an election, whose keeper then failed to copy,
+    is already in the library: it becomes the keeper where it stands."""
+    out = _library_only(tmp_path, {"IMG_20210503_101500.jpg": b"keep" * 9})
+    mf = pc.Manifest(str(out))
+    (dev,) = [dict(r) for r in mf.db.execute("SELECT * FROM files")]
+    cur = mf.db.execute(
+        "INSERT INTO files(src,parent,name,ext,size,mtime,kind,meta_done,sha256,"
+        "action,dest,copied) VALUES(?,?,?,?,?,?,?,1,?,?,?,0)",
+        (str(tmp_path / "gone" / "x.jpg"), str(tmp_path / "gone"), "x.jpg",
+         ".jpg", 36, 1.0, "picture", dev["sha256"], "copy", "2021/05/x.jpg"))
+    k = cur.lastrowid
+    mf.db.execute("UPDATE files SET action='dup', dup_of=?, dup_tier=1 "
+                  "WHERE id=?", (k, dev["id"]))
+    mf.error(k, "apply", "", "copy: unreadable")
+    mf.commit()
+    args = pc.build_parser().parse_args(["apply", "-o", str(out), "--apply"])
+    args.verify, args.workers = True, 1
+    promoted = pc._promote_failed_keepers(mf, args)
+    row = dict(mf.db.execute("SELECT * FROM files WHERE id=?",
+                             (dev["id"],)).fetchone())
+    mf.close()
+    assert promoted == [], "nothing to copy: it is already in the library"
+    assert (row["action"], row["copied"], row["dest"]) == \
+        ("copy", 1, dev["dest"])
+
+
+def test_import_refuses_when_the_library_drive_is_full(tmp_path, monkeypatch):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "a.jpg", b"a" * 3000)
+    real = di.shutil.disk_usage
+    monkeypatch.setattr(di.shutil, "disk_usage",
+                        lambda p: real(p)._replace(free=4000))
+    code = _exit_code(_import_argv(card, out, "--to-library", "--apply"))
+    assert code == 2
+    assert _rows(out) == []
+
+
+class UnpluggedDevice(CountingDevice):
+    def open(self, f):
+        if self.opens >= 1:
+            self.opens += 1
+            raise ds.DeviceUnavailable("Phone went away")
+        return super().open(f)
+
+
+def test_an_unplugged_device_stops_the_run(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    for n in "abcd":
+        _write(card / f"{n}.jpg", n.encode() * 30)
+    dev = UnpluggedDevice(str(card), "Phone")
+    res = _apply(dev, out)
+    assert dev.opens == 2, "one failure is enough to know it is gone"
+    assert (res["new"], res["errors"]) == (1, 1) and res.get("stopped")
+
+
+def test_an_unreachable_device_is_a_plain_error(tmp_path, monkeypatch, capsys):
+    class Gone:
+        name = "Phone"
+
+        def walk(self):
+            raise ds.DeviceUnavailable("Connect Phone and unlock it.")
+            yield
+
+    monkeypatch.setattr(di, "open_device", lambda *a: Gone())
+    card = tmp_path / "card"
+    os.makedirs(str(card))
+    code = _exit_code(_import_argv(card, tmp_path / "out", "--to-library"))
+    assert code == 2
+    assert "unlock it" in capsys.readouterr().out
+
+
+def test_the_split_plan_still_shows_what_it_keeps():
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(here, "ui", "static", "app.js"), encoding="utf-8") as fh:
+        js = fh.read()
+    assert 'add("Kept in place", fmtNum(r.kept));' in js
