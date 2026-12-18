@@ -322,7 +322,181 @@ def test_failed_stream_leaves_no_file_and_no_ledger_row(tmp_path):
     assert os.listdir(str(out / ".import_tmp")) == []
     mf = pc.Manifest(str(out))
     ledger = {r[0] for r in mf.db.execute("SELECT rel_path FROM imported")}
-    errs = mf.db.execute("SELECT phase, path FROM errors").fetchall()
+    errs = mf.db.execute("SELECT phase, path FROM errors "
+                         "WHERE phase='import'").fetchall()
     mf.close()
     assert ledger == {"a.jpg", "c.jpg"}
     assert [tuple(e) for e in errs] == [("import", "b.jpg")]
+
+
+# --------------------------------------------------------------------------
+# Task 4: placing new files into Source and the library
+# --------------------------------------------------------------------------
+import struct  # noqa: E402
+from datetime import datetime as _dt  # noqa: E402
+
+
+def _box(tag, body):
+    return struct.pack(">I", len(body) + 8) + tag + body
+
+
+def _mp4(created: _dt, seconds: float):
+    ct = int((created - _dt(1904, 1, 1)).total_seconds())
+    mvhd = b"\0\0\0\0" + struct.pack(">IIII", ct, ct, 600, int(seconds * 600))
+    return (_box(b"ftyp", b"isom" + b"\0" * 8)
+            + _box(b"moov", _box(b"mvhd", mvhd + b"\0" * 80)))
+
+
+class RenamedDevice(ds.FolderDevice):
+    """Presents its files under other names, for names no disk would allow."""
+
+    def __init__(self, root, name, rename):
+        super().__init__(root, name)
+        self.rename = rename
+
+    def walk(self):
+        for f in super().walk():
+            rel = self.rename.get(f.rel_path, f.rel_path)
+            yield ds.DeviceFile(f.object_id, rel, rel, f.size, f.mtime)
+
+
+def _rows(out):
+    mf = pc.Manifest(str(out))
+    rows = [dict(r) for r in mf.db.execute("SELECT * FROM files ORDER BY id")]
+    mf.close()
+    return rows
+
+
+def _read(p):
+    with open(str(p), "rb") as fh:
+        return fh.read()
+
+
+def test_into_source_keeps_the_device_layout(tmp_path):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    _write(card / "DCIM" / "100APPLE" / "IMG_1.JPG", b"one" * 20)
+    os.makedirs(str(src))
+    res = _apply(ds.FolderDevice(str(card), "Phone"), out, src=src,
+                 to_library=False)
+    assert res["new"] == 1
+    assert _read(src / "Phone" / "DCIM" / "100APPLE" / "IMG_1.JPG") == b"one" * 20
+    assert _rows(out) == [], "Source-only: the next consolidate indexes it"
+
+
+def test_into_source_never_overwrites(tmp_path):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    _write(card / "DCIM" / "IMG_1.JPG", b"new" * 20)
+    old = _write(src / "Phone" / "DCIM" / "IMG_1.JPG", b"old" * 20)
+    _apply(ds.FolderDevice(str(card), "Phone"), out, src=src, to_library=False)
+    assert _read(old) == b"old" * 20
+    names = sorted(os.listdir(str(src / "Phone" / "DCIM")))
+    assert len(names) == 2 and names[0] == "IMG_1.JPG"
+    assert names[1].startswith("IMG_1_") and names[1].endswith(".JPG")
+    assert _read(src / "Phone" / "DCIM" / names[1]) == b"new" * 20
+
+
+def test_into_library_is_dated(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "DCIM" / "IMG_20210503_101500.jpg", b"d" * 33)
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert _read(out / "2021" / "05" / "IMG_20210503_101500.jpg") == b"d" * 33
+    (row,) = _rows(out)
+    assert (row["action"], row["copied"], row["verified"]) == ("copy", 1, 1)
+    assert row["imported_run"] == "run1"
+    assert row["dest"] == "2021/05/IMG_20210503_101500.jpg"
+    assert row["src"] == "device:Phone/DCIM/IMG_20210503_101500.jpg"
+    assert row["sha256"] and row["meta_done"] == 1
+
+
+def test_undated_goes_to_unclassified_under_the_device(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    p = _write(card / "DCIM" / "x.jpg", b"u" * 21)
+    os.utime(p, (100, 100))                     # 1970: discarded as a date
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert _read(out / "unclassified" / "Phone" / "DCIM" / "x.jpg") == b"u" * 21
+
+
+def test_same_name_two_folders_same_month_both_kept(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "A" / "IMG_20210503_000000.jpg", b"a" * 30)
+    _write(card / "B" / "IMG_20210503_000000.jpg", b"b" * 31)
+    res = _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert res["new"] == 2
+    got = sorted(_read(out / "2021" / "05" / n)
+                 for n in os.listdir(str(out / "2021" / "05")))
+    assert got == [b"a" * 30, b"b" * 31]
+
+
+def test_illegal_and_long_device_names_are_sanitized(tmp_path):
+    card, out, src = tmp_path / "card", tmp_path / "out", tmp_path / "src"
+    os.makedirs(str(src))
+    _write(card / "f1.jpg", b"1" * 40)
+    _write(card / "f2.jpg", b"2" * 41)
+    long_stem = "L" * 200
+    dev = RenamedDevice(str(card), "My:Phone?", {
+        "f1.jpg": "a:b?./IMG_1.jpg", "f2.jpg": f"DCIM/{long_stem}.jpg"})
+    res = _apply(dev, out, src=src)
+    assert (res["new"], res["errors"]) == (2, 0)
+    rows = _rows(out)
+    assert len(rows) == 2
+    for r in rows:
+        assert os.path.exists(pc.lp(r["src"]))
+        full = os.path.join(str(out), r["dest"].replace("/", os.sep))
+        assert len(full) <= pc.MAX_DEST_PATH
+        assert os.path.exists(pc.lp(full))
+        for part in r["dest"].split("/"):
+            assert pc.sanitize_component(part) == part
+
+
+def test_live_photo_video_follows_its_still(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "DCIM" / "IMG_20200214_120000.JPG", b"s" * 50)
+    _write(card / "DCIM" / "IMG_20200214_120000.MOV",
+           _mp4(_dt(2023, 7, 1, 12, 0, 0), 2.0))
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert sorted(_tree(out / "2020")) == [
+        "02/IMG_20200214_120000.JPG", "02/IMG_20200214_120000.MOV"]
+
+
+def test_lone_short_video_keeps_its_own_date(tmp_path):
+    card, out = tmp_path / "card", tmp_path / "out"
+    _write(card / "DCIM" / "clip.MOV", _mp4(_dt(2023, 7, 1, 12, 0, 0), 2.0))
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    assert _tree(out / "2023") == {"07/clip.MOV"}
+
+
+def test_sidecar_is_renamed_with_its_parent(tmp_path):
+    out = tmp_path / "out"
+    first = tmp_path / "card1"
+    _write(first / "IMG_20210503_000000.jpg", b"first" * 9)
+    _apply(ds.FolderDevice(str(first), "Old"), out)
+    card = tmp_path / "card"
+    _write(card / "IMG_20210503_000000.jpg", b"second" * 9)
+    _write(card / "IMG_20210503_000000.AAE", b"<plist/>")
+    _apply(ds.FolderDevice(str(card), "Phone"), out)
+    names = sorted(os.listdir(str(out / "2021" / "05")))
+    assert len(names) == 3
+    suffixed = [n for n in names if n != "IMG_20210503_000000.jpg"]
+    stems = {os.path.splitext(n)[0] for n in suffixed}
+    assert len(stems) == 1 and stems.pop().startswith("IMG_20210503_000000_")
+    assert {os.path.splitext(n)[1] for n in suffixed} == {".jpg", ".AAE"}
+
+
+def test_both_targets_then_consolidate_copies_nothing_again(tmp_path):
+    card, src, out = tmp_path / "card", tmp_path / "src", tmp_path / "out"
+    os.makedirs(str(src))
+    _write(card / "DCIM" / "IMG_20210503_101500.jpg", b"both" * 11)
+    _apply(ds.FolderDevice(str(card), "Phone"), out, src=src)
+    (row,) = _rows(out)
+    assert row["src"] == os.path.join(str(src), "Phone", "DCIM",
+                                      "IMG_20210503_101500.jpg")
+    pc.main(["run", "-i", str(src), "-o", str(out), "--apply"])
+    assert os.listdir(str(out / "2021" / "05")) == ["IMG_20210503_101500.jpg"]
+    rows = _rows(out)
+    assert len(rows) == 1 and rows[0]["copied"] == 1
+    assert rows[0]["dest"] == "2021/05/IMG_20210503_101500.jpg"
+    mf = pc.Manifest(str(out))
+    n_err = mf.db.execute("SELECT COUNT(*) FROM errors WHERE phase='apply'"
+                          ).fetchone()[0]
+    mf.close()
+    assert n_err == 0

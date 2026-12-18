@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 
 import photo_consolidate as pc
@@ -79,8 +80,12 @@ def _clear_staging(tmp_dir: str):
     except OSError:
         return
     for name in entries:
+        full = pc.lp(os.path.join(tmp_dir, name))
         try:
-            os.remove(pc.lp(os.path.join(tmp_dir, name)))
+            if os.path.isdir(full):
+                shutil.rmtree(full, ignore_errors=True)
+            else:
+                os.remove(full)
         except OSError:
             pass
 
@@ -91,9 +96,12 @@ def transfer(device, f: DeviceFile, tmp_dir: str) -> tuple[str, str]:
     The file only appears under its final name once it is whole, so a phone
     unplugged mid-file leaves nothing that looks finished.
     """
-    os.makedirs(pc.lp(tmp_dir), exist_ok=True)
+    # One folder per file, so the staged copy keeps its own name: a date is
+    # read from the file name when there is no better one.
     base = pc.sanitize_component(f.rel_path.rsplit("/", 1)[-1], "unnamed")
-    path = os.path.join(tmp_dir, f"{pc.hash6(f.persistent_id)}_{base}")
+    holder = os.path.join(tmp_dir, pc.hash6(f.persistent_id))
+    os.makedirs(pc.lp(holder), exist_ok=True)
+    path = os.path.join(holder, base)
     part = path + ".part"
     h = hashlib.sha256()
     try:
@@ -195,9 +203,212 @@ def _ledger(mf, opts, f: DeviceFile, sha256, outcome, file_id):
          sha256, outcome, file_id, datetime.now().isoformat(timespec="seconds")))
 
 
+def _split(rel_path: str) -> tuple[str, str]:
+    d, _, name = rel_path.rpartition("/")
+    return d, name
+
+
+def _stem_key(rel_path: str) -> tuple[str, str]:
+    d, name = _split(rel_path)
+    return d.lower(), os.path.splitext(name)[0].lower()
+
+
+def _clean_parts(rel_dir: str) -> list[str]:
+    return [pc.sanitize_component(c) for c in rel_dir.split("/") if c]
+
+
+def _free_path(path: str, sha256: str) -> tuple[str, bool]:
+    """A path that will not overwrite anything; -> (path, already_there).
+
+    A different file in the way gives this one a content-derived suffix, the
+    same rule as the library uses, so a rerun reproduces the same name."""
+    stem, ext = os.path.splitext(path)
+    cands = [path] + [f"{stem}_{sha256[:6]}{ext}"] + [
+        f"{stem}_{sha256[:6]}_{i}{ext}" for i in range(2, pc.MAX_PLACE_ATTEMPTS)]
+    for c in cands:
+        if not os.path.exists(pc.lp(c)):
+            return c, False
+        try:
+            if pc.sha256_file(c) == sha256:
+                return c, True
+        except OSError:
+            pass
+    raise RuntimeError(f"no free name for {path}")
+
+
+def place_in_source(tmp_path: str, f: DeviceFile, opts: ImportOptions,
+                    sha256: str, stem_hint: str | None = None) -> str:
+    """Copy into Source/<device>/<path on device>; -> the path written."""
+    d, name = _split(f.rel_path)
+    name = pc.sanitize_component(name, "unnamed")
+    if stem_hint:
+        name = stem_hint + os.path.splitext(name)[1]
+    target = os.path.join(opts.source_root,
+                          pc.sanitize_component(opts.device_name, "device"),
+                          *_clean_parts(d), name)
+    target, there = _free_path(target, sha256)
+    if not there:
+        os.makedirs(pc.lp(os.path.dirname(target)), exist_ok=True)
+        got = pc.copy_and_hash(tmp_path, target)
+        if got != sha256:
+            os.remove(pc.lp(target))
+            raise OSError(f"copy into Source did not verify: {target}")
+    return target
+
+
+def _taken(mf, ctx) -> dict:
+    """Every library path already claimed, copied or still planned: a pending
+    consolidate would otherwise copy over a file the import put there."""
+    if "taken" not in ctx:
+        ctx["taken"] = {r["dest"].lower(): (r["sha256"], r["src"], r["id"])
+                        for r in mf.db.execute(
+                            "SELECT id,src,dest,sha256 FROM files "
+                            "WHERE dest IS NOT NULL")}
+    return ctx["taken"]
+
+
+def _device_label(mf, opts, f: DeviceFile, sha256: str) -> str:
+    label = f"device:{opts.device_name}/{f.rel_path}"
+    if mf.db.execute("SELECT 1 FROM files WHERE src=?", (label,)).fetchone():
+        # A phone reset restarts its numbering: same path, different photo.
+        label += f"#{sha256[:6]}"
+    return label
+
+
+def _still_ts(mf, opts, ctx, f: DeviceFile):
+    """The capture time of the Live Photo still this video belongs to."""
+    hit = ctx.setdefault("stills", {}).get(_stem_key(f.rel_path))
+    if hit is not None:
+        return hit
+    d, name = _split(f.rel_path)
+    prefix = (f"{d}/" if d else "") + os.path.splitext(name)[0] + "."
+    for r in mf.db.execute(
+            "SELECT i.rel_path, x.ts FROM imported i JOIN files x "
+            "ON x.id=i.file_id WHERE i.device=? AND i.rel_path >= ? "
+            "AND i.rel_path < ?", (opts.device_name, prefix, prefix + "\uffff")):
+        if pc.classify(r["rel_path"]) == "picture" and r["ts"]:
+            return r["ts"]
+    return None
+
+
+def note_known(mf, ctx, f: DeviceFile, file_id: int):
+    """A picture the library already had can still anchor its Live Photo
+    video and its sidecars."""
+    r = mf.db.execute("SELECT ts,dest,copied FROM files WHERE id=?",
+                      (file_id,)).fetchone()
+    if r is None:
+        return
+    key = _stem_key(f.rel_path)
+    if pc.classify(f.rel_path) == "picture" and r["ts"]:
+        ctx.setdefault("stills", {})[key] = r["ts"]
+    if r["copied"] and r["dest"]:
+        ctx.setdefault("lib_parents", {}).setdefault(key, r["dest"])
+
+
+def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
+                     sha256: str, run_id: str, ctx: dict,
+                     src_path: str | None) -> int | None:
+    """Date the file, file it into YYYY/MM, and record it; -> files.id."""
+    d, name = _split(f.rel_path)
+    name = pc.sanitize_component(name, "unnamed")
+    ext = os.path.splitext(name)[1].lower()
+    kind = pc.classify(name)
+    taken = _taken(mf, ctx)
+    key = _stem_key(f.rel_path)
+
+    if src_path:
+        st = os.stat(pc.lp(src_path))
+        src, parent, size, mtime = (src_path, os.path.dirname(src_path),
+                                    st.st_size, st.st_mtime)
+        name = os.path.basename(src_path)
+    else:
+        src = _device_label(mf, opts, f, sha256)
+        parent = f"device:{opts.device_name}/{d}"
+        size, mtime = f.size, f.mtime
+
+    if kind == "sidecar":
+        parent_dest = ctx.get("lib_parents", {}).get(key)
+        if parent_dest is None:
+            pc.log(f"[import] {f.rel_path}: no picture to go with, "
+                   f"left out of the library")
+            return None
+        base = os.path.splitext(parent_dest)[0]
+        rel = base + os.path.splitext(name)[1]
+        i = 1
+        while rel.lower() in taken:
+            i += 1
+            rel = f"{base}_{sha256[:6]}" + (f"_{i}" if i > 2 else "") \
+                + os.path.splitext(name)[1]
+            if i > pc.MAX_PLACE_ATTEMPTS:
+                raise RuntimeError(f"no free sidecar name for {f.rel_path}")
+        ts = ts_source = note = None
+        w = h = duration = pkey = payload = None
+        exif_count = 0
+        action = "sidecar"
+    else:
+        row = {"id": None, "src": tmp_path, "ext": ext, "kind": kind,
+               "size": f.size, "mtime": f.mtime}
+        (_id, ts, ts_source, note, w, h, exif_count, duration, pkey,
+         err) = pc._meta_worker(row, datetime.now() + timedelta(days=1), True)
+        if err:
+            mf.error(None, "metadata", src, err)
+        if (kind == "video" and opts.live_pairs and duration is not None
+                and duration <= pc.LIVE_PHOTO_MAX_SECONDS):
+            still = _still_ts(mf, opts, ctx, f)
+            if still:
+                ts, ts_source = still, "live_pair"
+        if ts:
+            rel_dir = f"{ts[0:4]}/{ts[5:7]}"
+        else:
+            rel_dir = "/".join(["unclassified",
+                                pc.sanitize_component(opts.device_name, "device")]
+                               + (_clean_parts(d) or ["_root"]))
+        stem = os.path.splitext(name)[0]
+        rel = pc._place(taken, rel_dir, stem, os.path.splitext(name)[1],
+                        opts.output_root, mf,
+                        {"id": None, "src": src, "sha256": sha256})
+        payload = pc.payload_hash_file(tmp_path, ext) if kind == "picture" else None
+        action = "copy"
+
+    dst = os.path.join(opts.output_root, rel.replace("/", os.sep))
+    os.makedirs(pc.lp(os.path.dirname(dst)), exist_ok=True)
+    if os.path.exists(pc.lp(dst)):
+        raise RuntimeError(f"library path already exists: {rel}")
+    if pc.copy_and_hash(tmp_path, dst) != sha256:
+        os.remove(pc.lp(dst))
+        raise OSError(f"copy into the library did not verify: {rel}")
+    partial = pc.partial_hash_file(tmp_path, f.size)
+    cur = mf.db.execute(
+        "INSERT INTO files(src,parent,name,ext,size,mtime,kind,meta_done,ts,"
+        "ts_source,ts_note,width,height,exif_count,duration,partial,sha256,"
+        "payload,pkey,action,dest,copied,verified,imported_run) "
+        "VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?)",
+        (src, parent, name, ext, size, mtime, kind, ts, ts_source, note, w, h,
+         exif_count, duration, partial, sha256, payload, pkey, action, rel,
+         run_id))
+    fid = cur.lastrowid
+    taken[rel.lower()] = (sha256, src, fid)
+    if kind == "picture":
+        ctx.setdefault("stills", {})[key] = ts
+        ctx.setdefault("lib_parents", {})[key] = rel
+    return fid
+
+
 def place_new(mf, device, opts, f: DeviceFile, tmp_path: str, sha256: str,
               run_id: str, ctx: dict) -> int | None:
     """Put a file the library does not have where the options say."""
+    src_path = None
+    if opts.to_source:
+        hint = None
+        if pc.classify(f.rel_path) == "sidecar":
+            hint = ctx.get("src_parents", {}).get(_stem_key(f.rel_path))
+        src_path = place_in_source(tmp_path, f, opts, sha256, hint)
+        if pc.classify(f.rel_path) == "picture":
+            ctx.setdefault("src_parents", {})[_stem_key(f.rel_path)] = \
+                os.path.splitext(os.path.basename(src_path))[0]
+    if opts.to_library:
+        return place_in_library(mf, tmp_path, f, opts, sha256, run_id, ctx,
+                                src_path)
     return None
 
 
@@ -210,7 +421,12 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
     res = {"new": 0, "known": 0, "errors": 0}
     ctx: dict = {}
     try:
-        for i, f in enumerate(pc.progress(plan.to_check,
+        # Pictures first: a Live Photo video takes its still's date, and a
+        # sidecar its picture's name, so those have to be settled first.
+        order = {"picture": 0, "video": 1, "sidecar": 2}
+        todo = sorted(plan.to_check, key=lambda f: (
+            order.get(pc.classify(f.rel_path), 3), f.rel_path))
+        for i, f in enumerate(pc.progress(todo,
                                           total=len(plan.to_check),
                                           desc="import"), 1):
             tmp = None
@@ -218,6 +434,7 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
                 tmp, sha = transfer(device, f, tmp_dir)
                 known = find_known(mf, tmp, f.size, sha, opts.output_root)
                 if known is not None:
+                    note_known(mf, ctx, f, known)
                     _ledger(mf, opts, f, sha, "known", known)
                     res["known"] += 1
                 else:
@@ -236,6 +453,8 @@ def run_import(mf, device, opts: ImportOptions, plan: ImportPlan,
             if i % LEDGER_COMMIT_EVERY == 0:
                 mf.commit()
     finally:
+        if res["new"] and opts.to_library:
+            mf.set("last_import", run_id)
         mf.commit()
         _clear_staging(tmp_dir)
     pc.log(f"[import] {res['new']:,} new, {res['known']:,} already in the "
