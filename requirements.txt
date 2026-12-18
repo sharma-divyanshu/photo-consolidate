@@ -1,0 +1,25 @@
+# photo_consolidate.py
+#
+# The script starts without any of these and tells you what it lost.
+
+# EXIF dates, image dimensions, and all image decoding.
+Pillow>=10.0
+
+# HEIC/HEIF pixel access.  Dates from .heic files work without it -- the
+# built-in ISO-BMFF reader pulls those straight out of the container -- but
+# near-dupe fingerprinting of HEIC needs a real decoder.
+pillow-heif>=0.15
+
+# RAW EXIF (CR2/NEF/ARW/...).  Pure python, header-only reads.
+exifread>=3.0
+
+# RAW thumbnails in the UI.  Most RAW files carry an embedded JPEG preview that
+# Pillow can read on its own, which is far cheaper than demosaicing; this is the
+# fallback for the ones that do not.
+rawpy>=0.18
+
+# Only needed for the `near-dupes` command.
+imagehash>=4.3
+
+# Progress bars.  Optional - the script runs fine without it.
+tqdm>=4.66

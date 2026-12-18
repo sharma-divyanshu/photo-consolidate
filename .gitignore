@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.photo_consolidate.sqlite*
+.photo_classify.sqlite*
+report_*.csv
+report_summary.txt
+
+# the launcher builds this
+.venv/
+
+# built by tools/make_macos_app.sh
+Photo Library.app/
+# built by the Windows launcher
+Photo Library.lnk
+
+# built by the Windows launcher (current name)
+Simple Photo Manager.lnk
+
+# local test runs and editor/OS clutter
+output/
+.vscode/
+.DS_Store

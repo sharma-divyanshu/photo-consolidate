@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simple Photo Manager</title>
+<link rel="icon" type="image/png" sizes="512x512" href="/static/icon.png">
+<link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+<link rel="apple-touch-icon" href="/static/icon.png">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<script>window.TOKEN = "__TOKEN__";</script>
+
+<header class="bar">
+  <div class="brand">Simple Photo Manager</div>
+  <nav class="tabs">
+    <button class="tab active" data-page="gallery">Gallery</button>
+    <button class="tab" data-page="config">Settings</button>
+  </nav>
+  <div class="spacer"></div>
+  <div id="jobchip" class="chip hidden"></div>
+</header>
+
+<!-- ------------------------------------------------------------------ -->
+<section id="page-gallery" class="page">
+  <div class="actions" id="actions">
+    <button class="act" data-action="scan"
+            title="Read the source and record what is there. Changes nothing.">Scan source</button>
+    <button class="act primary" data-action="consolidate"
+            title="Build the dated library, collapsing tier-1 (identical bytes) and
+tier-2 (same image, different metadata) duplicates. Shows a plan first.">Dedup &amp; consolidate</button>
+    <button class="act" data-action="classify"
+            title="Move memes, screenshots and documents out of the library, and
+anything uncertain into Review.">Split non-photos</button>
+    <button class="act" data-action="near-dupes"
+            title="Tier 3: find pictures that are visually the same but not identical
+— resized, recompressed or lightly cropped. Writes
+report_near_duplicates.csv and deletes nothing. Slow: it decodes
+every picture in the library.">Find near-duplicates</button>
+    <div class="spacer"></div>
+    <button class="act ghost" id="btn-log">Log</button>
+  </div>
+
+  <div class="body">
+    <aside class="side">
+      <div id="viewlist"></div>
+      <div class="side-title">Filter</div>
+      <div class="filters">
+        <select id="kind">
+          <option value="">Pictures &amp; videos</option>
+          <option value="picture">Pictures only</option>
+          <option value="video">Videos only</option>
+        </select>
+        <select id="sort">
+          <option value="date">Sort by date</option>
+          <option value="name">Sort by name</option>
+          <option value="size">Sort by size</option>
+          <option value="path">Sort by path</option>
+        </select>
+        <label class="check"><input type="checkbox" id="desc"> Newest first</label>
+        <label class="check"><input type="checkbox" id="treemode"> Group by folder</label>
+        <input type="search" id="q" placeholder="Search name or path">
+      </div>
+    </aside>
+
+    <main class="grid-wrap" id="gridwrap">
+      <div id="gridhead" class="gridhead">
+        <span id="gridcount"></span>
+        <span id="selinfo" class="selinfo hidden"></span>
+        <span class="spacer"></span>
+        <button class="act ghost tiny hidden" id="btn-selall">Select all loaded</button>
+        <!-- Label and tooltip are set per view by renderSel: "Leave in
+             place" is true of a pending copy and a pending move alike, but in
+             Near duplicates nothing is going to move and the button has to say
+             what it does there instead. -->
+        <button class="act ghost tiny hidden" id="btn-exclude">Leave in place</button>
+        <button class="act ghost tiny hidden" id="btn-include"
+          title="Put these back into the plan.">Undo</button>
+        <button class="act primary tiny hidden" id="btn-apply"
+          title="Carry out the decisions already made, and leave everything
+                 still undecided for later.">Apply</button>
+        <button class="act ghost tiny hidden" id="btn-expand">Expand all</button>
+        <button class="act ghost tiny hidden" id="btn-collapse">Collapse all</button>
+      </div>
+      <div id="foldertree" class="tree hidden"></div>
+      <div id="grid" class="grid"></div>
+      <div id="sentinel" class="sentinel"></div>
+      <div id="empty" class="empty hidden"></div>
+    </main>
+  </div>
+</section>
+
+<!-- ------------------------------------------------------------------ -->
+<section id="page-config" class="page hidden">
+  <div class="config">
+    <h2>Directories</h2>
+    <p class="hint">The source is opened read-only and is never written to.</p>
+    <div id="dirs"></div>
+
+    <h2>Consolidation</h2>
+    <div class="row">
+      <label>Parallel readers
+        <input type="number" id="workers" min="1" max="64">
+        <span class="hint">2 suits a spinning USB drive; use 8+ on an SSD.</span>
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" id="verify">
+      Verify every copy by re-reading it</label>
+    <label class="check"><input type="checkbox" id="live_pairs">
+      Keep Live Photo pairs together</label>
+    <label class="check"><input type="checkbox" id="name_match">
+      Collapse same-named pictures that also look the same</label>
+    <label class="check"><input type="checkbox" id="deep_pixel">
+      Deep pixel comparison for non-JPEG/PNG (slow)</label>
+
+    <h2>Non-photo classifier</h2>
+    <p class="hint">Files scoring above <em>keep</em> stay put; below <em>move</em>
+       they go to the non-photo folder; anything between goes to review.</p>
+    <div class="row">
+      <label>Keep above <input type="number" id="keep_above" step="0.05" min="0" max="1"></label>
+      <label>Move below <input type="number" id="move_below" step="0.05" min="0" max="1"></label>
+      <label>Frames per video <input type="number" id="frames" min="1" max="15"></label>
+    </div>
+
+    <div class="config-foot">
+      <button id="save" class="act primary">Save settings</button>
+      <button id="clearthumbs" class="act ghost">Clear thumbnail cache</button>
+      <span id="saved" class="saved"></span>
+    </div>
+    <div id="cfgerrors" class="errors"></div>
+    <p class="hint" id="cfgpath"></p>
+  </div>
+</section>
+
+<!-- ------------------------------------------------------------------ -->
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head"><span id="modal-title"></span>
+      <button class="x" data-close>&times;</button></div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot"></div>
+  </div>
+</div>
+
+<div id="lightbox" class="lightbox hidden">
+  <button class="x" data-close>&times;</button>
+  <button class="lb-nav prev" id="lb-prev" title="Previous (←)">&#8249;</button>
+  <button class="lb-nav next" id="lb-next" title="Next (→)">&#8250;</button>
+  <div class="lb-stage"><img id="lb-img" alt=""><video id="lb-vid" controls class="hidden"></video></div>
+  <div class="lb-meta" id="lb-meta"></div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

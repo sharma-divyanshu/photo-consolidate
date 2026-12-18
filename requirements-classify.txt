@@ -1,0 +1,15 @@
+# clean_library.py only.
+#
+# Kept separate because these are large (torch alone is hundreds of MB) and the
+# consolidator never imports them.  Install only if you want to sift memes,
+# screenshots and documents out of a library.
+
+-r requirements.txt
+
+torch>=2.0
+# torchvision only for its image processor: transformers uses it to resize and
+# normalise a batch, several times faster than the PIL/numpy path it falls back
+# to.  Without it everything still runs, just slower.
+torchvision>=0.15
+transformers>=4.30
+opencv-python>=4.8

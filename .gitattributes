@@ -1,0 +1,4 @@
+# Shell scripts run on macOS/Linux and break with CRLF line endings.
+*.sh       text eol=lf
+*.command  text eol=lf
+*.bat      text eol=crlf
