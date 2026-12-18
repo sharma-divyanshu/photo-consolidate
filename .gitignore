@@ -21,3 +21,6 @@ Simple Photo Manager.lnk
 output/
 .vscode/
 .DS_Store
+
+# executor scratch (superpowers)
+.superpowers/
