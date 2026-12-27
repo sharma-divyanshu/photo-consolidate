@@ -2215,8 +2215,26 @@ class FolderNamer:
 # --------------------------------------------------------------------------
 # destination assignment
 # --------------------------------------------------------------------------
+def keep_rel_dir(src_dir: str, input_root: str) -> str | None:
+    """`src_dir` relative to Source, as a library folder: "" for Source itself,
+    None when it is not inside Source at all."""
+    try:
+        rel = os.path.relpath(src_dir, input_root)
+    except ValueError:                  # another drive
+        return None
+    parts = rel.split(os.sep)
+    if parts[0] == os.pardir:
+        return None
+    return "/".join(sanitize_component(p) for p in parts if p != os.curdir)
+
+
 def assign_destinations(mf: Manifest, args):
-    namer = FolderNamer(mf, mf.get("input_root", args.input))
+    keep = getattr(args, "keep_folders", False)
+    # Remembered because `apply` may have to place a file too, when a keeper
+    # fails, and has to follow the plan it is carrying out.
+    mf.set("layout", "folders" if keep else "dates")
+    input_root = mf.get("input_root", args.input)
+    namer = FolderNamer(mf, input_root)
     pair_info = {}
     for r in mf.db.execute(
             "SELECT id,pair_of,ts,parent FROM files WHERE pair_of IS NOT NULL"):
@@ -2252,7 +2270,10 @@ def assign_destinations(mf: Manifest, args):
                 ts = still["ts"] or ts
                 src_dir = still["parent"]
 
-        if ts:
+        rel_dir = keep_rel_dir(src_dir, input_root) if keep else None
+        if rel_dir is not None:
+            pass
+        elif ts:
             rel_dir = f"{ts[0:4]}/{ts[5:7]}"
         else:
             rel_dir = f"unclassified/{namer.name_for(src_dir)}"
@@ -2272,6 +2293,9 @@ def assign_destinations(mf: Manifest, args):
 
 
 MAX_PLACE_ATTEMPTS = 64
+# A kept folder can be so deep that the path budget leaves no room for a name.
+# The name is never cut below this; lp() is what makes the longer path work.
+MIN_STEM = 16
 
 
 def _sha_for(mf, file_id, src, known):
@@ -2300,13 +2324,15 @@ def _place(taken, rel_dir, stem, ext, out_root, mf, row):
     truncating the stem: truncating the suffix away regenerated the incumbent's
     name on every retry, and the loop span forever.
     """
+    prefix = f"{rel_dir}/" if rel_dir else ""       # "" is the library root
+
     def build(s, suffix=""):
         tail = f"{suffix}{ext}"
         over = len(os.path.join(
-            out_root, f"{rel_dir}/{s}{tail}".replace("/", os.sep))) - MAX_DEST_PATH
+            out_root, f"{prefix}{s}{tail}".replace("/", os.sep))) - MAX_DEST_PATH
         if over > 0:
-            s = s[:max(0, len(s) - over)]
-        return f"{rel_dir}/{s}{tail}"
+            s = s[:max(MIN_STEM, len(s) - over)].rstrip()
+        return f"{prefix}{s}{tail}"
 
     rel = build(stem)
     key = rel.lower()
@@ -2524,14 +2550,16 @@ def _promote_failed_keepers(mf: Manifest, args):
                            "WHERE dest IS NOT NULL"):
         taken[r["dest"].lower()] = (r["sha256"], r["src"], r["id"])
 
+    keep = mf.get("layout") == "folders"
     promoted = []
     for k in failed:
         # A member that has itself already failed this run is not a
         # candidate: when two copies are both unreadable, promoting each in
         # turn only retries the same two failures until the rounds run out.
         members = mf.db.execute(
-            "SELECT id,src,name,ext,ts,size,width,height,exif_count,sha256,"
-            "dup_tier,copied,dest FROM files WHERE action='dup' AND dup_of=? "
+            "SELECT id,src,parent,name,ext,ts,size,width,height,exif_count,"
+            "sha256,dup_tier,copied,dest FROM files "
+            "WHERE action='dup' AND dup_of=? "
             "AND excluded=0 "
             "AND id NOT IN (SELECT file_id FROM errors WHERE phase='apply' "
             "AND file_id IS NOT NULL)",
@@ -2559,7 +2587,11 @@ def _promote_failed_keepers(mf: Manifest, args):
             del taken[k["dest"].lower()]
         # A duplicate belongs exactly where its keeper was going: same content,
         # so the same date bucket and the same unclassified folder mapping.
-        rel_dir = os.path.dirname(k["dest"])
+        # Unless folders are kept: then it stays in the one it was found in.
+        rel_dir = (keep_rel_dir(new_keeper["parent"], mf.get("input_root", ""))
+                   if keep else None)
+        if rel_dir is None:
+            rel_dir = os.path.dirname(k["dest"])
         stem, ext = os.path.splitext(sanitize_component(new_keeper["name"], "unnamed"))
         try:
             rel = _place(taken, rel_dir, stem, ext, args.output, mf, new_keeper)
@@ -2962,6 +2994,8 @@ def write_reports(mf: Manifest, args):
     tocopy = one("SELECT COALESCE(SUM(size),0) FROM files "
                  "WHERE action IN ('copy','sidecar')")
     copied = one("SELECT COUNT(*) FROM files WHERE copied=1")
+    keep = mf.get("layout") == "folders"
+    undated = "no usable date" if keep else "undated -> unclassified"
 
     lines = [
         f"photo_consolidate {VERSION}",
@@ -2980,7 +3014,7 @@ def write_reports(mf: Manifest, args):
         "",
         f"bytes to write           {tocopy / 2**30:>12.1f} GiB",
         f"files already copied     {copied:>12,}",
-        f"undated -> unclassified  {n_unc:>12,}",
+        f"{undated:<24} {n_unc:>12,}",
         "",
         "date source breakdown",
     ]
@@ -2992,12 +3026,18 @@ def write_reports(mf: Manifest, args):
                         "WHERE action='copy' AND ts IS NOT NULL "
                         "GROUP BY 1 ORDER BY 1"):
         lines.append(f"  {r[0]:<16} {r[1]:>12,}")
-    lines += ["", "largest unclassified folders"]
-    for r in db.execute(
-            "SELECT fo.folder_name, COUNT(*) FROM files f "
-            "JOIN folders fo ON fo.src_dir = f.parent "
-            "WHERE f.action='copy' AND f.ts IS NULL "
-            "GROUP BY 1 ORDER BY 2 DESC LIMIT 25"):
+    if keep:
+        lines += ["", "folders with the most undated files"]
+        worst = ("SELECT parent, COUNT(*) FROM files "
+                 "WHERE action='copy' AND ts IS NULL "
+                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 25")
+    else:
+        lines += ["", "largest unclassified folders"]
+        worst = ("SELECT fo.folder_name, COUNT(*) FROM files f "
+                 "JOIN folders fo ON fo.src_dir = f.parent "
+                 "WHERE f.action='copy' AND f.ts IS NULL "
+                 "GROUP BY 1 ORDER BY 2 DESC LIMIT 25")
+    for r in db.execute(worst):
         lines.append(f"  {r[0]:<40} {r[1]:>10,}")
 
     text = "\n".join(lines) + "\n"
@@ -3020,6 +3060,7 @@ def manifest_summary(mf: Manifest) -> dict:
     """
     one = lambda q: mf.db.execute(q).fetchone()[0]      # noqa: E731
     return {
+        "layout": mf.get("layout", "dates"),
         "scanned": one("SELECT COUNT(*) FROM files"),
         "to_copy": one("SELECT COUNT(*) FROM files WHERE action='copy'"),
         "sidecars": one("SELECT COUNT(*) FROM files WHERE action='sidecar'"),
@@ -3081,8 +3122,9 @@ def report_env():
 def build_parser():
     p = argparse.ArgumentParser(
         prog="photo_consolidate",
-        description="Consolidate a photo/video backup into a YYYY/MM tree "
-                    "with global deduplication.  Source is never modified.")
+        description="Consolidate a photo/video backup into a YYYY/MM tree, or "
+                    "into its original folders, with global deduplication.  "
+                    "Source is never modified.")
     p.add_argument("command",
                    choices=["scan", "plan", "apply", "run", "audit", "near-dupes",
                             "import"],
@@ -3103,6 +3145,9 @@ def build_parser():
                    help="tier-2: fully decode non-JPEG/PNG pictures too (slow)")
     p.add_argument("--no-live-pairs", action="store_true",
                    help="do not keep Live Photo video halves with their stills")
+    p.add_argument("--keep-folders", action="store_true",
+                   help="keep the folders files were found in, instead of "
+                        "sorting them into YYYY/MM (plan, run and import)")
     p.add_argument("--recheck", action="store_true",
                    help="discard every cached hash and recompute from scratch")
     p.add_argument("--progress-json", action="store_true",
@@ -3131,7 +3176,8 @@ def build_parser():
                    help="with --to-source, put every file straight in the "
                         "import folder, without the device's subfolders")
     g.add_argument("--to-library", action="store_true",
-                   help="add new files to the library, sorted into YYYY/MM")
+                   help="add new files to the library, sorted into YYYY/MM "
+                        "(or, with --keep-folders, in the device's folders)")
     p.add_argument("--version", action="version", version=VERSION)
     return p
 

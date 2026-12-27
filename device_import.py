@@ -49,6 +49,9 @@ class ImportOptions:
     # device's own subfolders.  A folder another importer (Windows Photos)
     # fills flat then gets the same names, so nothing lands there twice.
     flat: bool = False
+    # Into the library keeps folders instead of filing into YYYY/MM: those of
+    # the Source copy when there is one, else <device name>/<device folders>.
+    keep_folders: bool = False
 
 
 @dataclass
@@ -343,31 +346,32 @@ def _device_label(mf, opts, f: DeviceFile, sha256: str) -> str:
 
 
 def _still_ts(mf, opts, ctx, f: DeviceFile):
-    """The capture time of the Live Photo still this video belongs to."""
+    """(ts, ts_source) of the Live Photo still this video belongs to."""
     hit = ctx.setdefault("stills", {}).get(_stem_key(f.rel_path))
     if hit is not None:
         return hit
     d, name = _split(f.rel_path)
     prefix = (f"{d}/" if d else "") + os.path.splitext(name)[0] + "."
     for r in mf.db.execute(
-            "SELECT i.rel_path, x.ts FROM imported i JOIN files x "
+            "SELECT i.rel_path, x.ts, x.ts_source "
+            "FROM imported i JOIN files x "
             "ON x.id=i.file_id WHERE i.device=? AND i.rel_path >= ? "
             "AND i.rel_path < ?", (opts.device_name, prefix, prefix + "\uffff")):
         if pc.classify(r["rel_path"]) == "picture" and r["ts"]:
-            return r["ts"]
+            return r["ts"], r["ts_source"]
     return None
 
 
 def note_known(mf, ctx, f: DeviceFile, file_id: int):
     """A picture the library already had can still anchor its Live Photo
     video and its sidecars."""
-    r = mf.db.execute("SELECT ts,dest,copied FROM files WHERE id=?",
+    r = mf.db.execute("SELECT ts,ts_source,dest,copied FROM files WHERE id=?",
                       (file_id,)).fetchone()
     if r is None:
         return
     key = _stem_key(f.rel_path)
     if pc.classify(f.rel_path) == "picture" and r["ts"]:
-        ctx.setdefault("stills", {})[key] = r["ts"]
+        ctx.setdefault("stills", {})[key] = r["ts"], r["ts_source"]
     if r["copied"] and r["dest"]:
         ctx.setdefault("lib_parents", {}).setdefault(key, r["dest"])
 
@@ -375,7 +379,7 @@ def note_known(mf, ctx, f: DeviceFile, file_id: int):
 def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
                      sha256: str, run_id: str, ctx: dict,
                      src_path: str | None) -> int | None:
-    """Date the file, file it into YYYY/MM, and record it; -> files.id."""
+    """Date the file, place it in the library, and record it; -> files.id."""
     d, name = _split(f.rel_path)
     name = safe_name(name)
     ext = os.path.splitext(name)[1].lower()
@@ -423,8 +427,18 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
                 and duration <= pc.LIVE_PHOTO_MAX_SECONDS):
             still = _still_ts(mf, opts, ctx, f)
             if still:
-                ts, ts_source = still, "live_pair"
-        if ts:
+                # A guessed date stays marked as one, on both halves.
+                ts = still[0]
+                ts_source = "fs_mtime" if still[1] == "fs_mtime" else "live_pair"
+        rel_dir = None
+        if opts.keep_folders and src_path:
+            rel_dir = pc.keep_rel_dir(parent, opts.source_root)
+        elif opts.keep_folders:
+            rel_dir = "/".join([pc.sanitize_component(opts.device_name, "device")]
+                               + _clean_parts(d))
+        if rel_dir is not None:
+            pass
+        elif ts:
             rel_dir = f"{ts[0:4]}/{ts[5:7]}"
         else:
             rel_dir = "/".join(["unclassified",
@@ -473,7 +487,8 @@ def place_in_library(mf, tmp_path: str, f: DeviceFile, opts: ImportOptions,
     fid = cur.lastrowid
     taken[rel.lower()] = (sha256, src, fid)
     if kind == "picture":
-        ctx.setdefault("stills", {})[key] = ts
+        if ts:
+            ctx.setdefault("stills", {})[key] = ts, ts_source
         ctx.setdefault("lib_parents", {})[key] = rel
     return fid
 
@@ -658,7 +673,8 @@ def _validate(args) -> ImportOptions:
                          live_pairs=not args.no_live_pairs,
                          source_subdir=(args.source_subdir or None)
                          if args.to_source else None,
-                         flat=bool(args.flat))
+                         flat=bool(args.flat),
+                         keep_folders=bool(args.keep_folders))
 
 
 def main(args) -> int:
