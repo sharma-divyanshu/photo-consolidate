@@ -163,3 +163,123 @@ def test_a_live_video_is_no_surer_of_its_date_than_its_still(tmp_path,
         "SELECT name,ts_source FROM files")}
     mf.close()
     assert got == {"IMG_1.jpg": "fs_mtime", "IMG_1.mov": "fs_mtime"}
+
+
+# --------------------------------------------------------------------------
+# the gallery, grouped by date
+# --------------------------------------------------------------------------
+UNSURE = "Date uncertain"
+
+
+def _gallery(tmp_path, rows):
+    """rows: (id, name, kind, ts, ts_source, pair_of); all in the library."""
+    from ui.library import Library
+    out = str(tmp_path / "out")
+    mf = pc.Manifest(out)
+    for i, name, kind, ts, source, pair in rows:
+        mf.db.execute(
+            "INSERT INTO files(id,src,parent,name,ext,size,mtime,kind,ts,"
+            "ts_source,pair_of,action,copied,dest) "
+            "VALUES(?,?,'/src/Goa',?,?,1,1.0,?,?,?,?,'copy',1,?)",
+            (i, f"/src/Goa/{name}", name, os.path.splitext(name)[1], kind, ts,
+             source, pair, f"Goa/{name}"))
+    mf.commit()
+    mf.close()
+    return Library({"output_dir": out, "nonphoto_dir": str(tmp_path / "np")})
+
+
+def _groups(lib, view="library", **kw):
+    got = lib.folders(view=view, group="date", max_age=0, **kw)
+    return {f["dir"]: f["count"] for f in got["folders"]}
+
+
+def _names(lib, folder, limit=200, view="library", **kw):
+    names, cursor = [], None
+    for _ in range(100):
+        page = lib.page(view=view, folder=folder, group="date", limit=limit,
+                        cursor=cursor, **kw)
+        names += [i["name"] for i in page["items"]]
+        cursor = page["next"]
+        if not cursor:
+            return names
+    raise AssertionError("paging never ended")
+
+
+MIXED = [(1, "jun30.jpg", "picture", "2019-06-30 23:59:59", "exif_original", None),
+         (2, "jul01.jpg", "picture", "2019-07-01 00:00:00", "filename", None),
+         (3, "jul31.jpg", "picture", "2019-07-31 23:59:59", "exif_original", None),
+         (4, "clip.mp4", "video", "2019-07-10 08:00:00", "video_meta", None),
+         (5, "guess1.jpg", "picture", "2019-07-05 00:00:00", "fs_mtime", None),
+         (6, "guess2.jpg", "picture", "2022-01-05 00:00:00", "fs_mtime", None),
+         (7, "none1.jpg", "picture", None, "none", None),
+         (8, "none2.jpg", "picture", None, "none", None)]
+
+
+def test_months_hold_real_dates_and_guesses_stand_apart(tmp_path):
+    lib = _gallery(tmp_path, MIXED)
+    assert _groups(lib) == {"2019/06": 1, "2019/07": 3, UNSURE: 4}
+    assert _groups(lib, kind="video") == {"2019/07": 1}
+    assert _groups(lib, q="guess") == {UNSURE: 2}
+
+
+def test_paging_a_date_group_returns_every_file_once(tmp_path):
+    lib = _gallery(tmp_path, MIXED)
+    unsure = ["guess1.jpg", "guess2.jpg", "none1.jpg", "none2.jpg"]
+    for limit in (1, 2, 3, 200):
+        for sort in ("date", "name"):
+            for desc in (False, True):
+                kw = dict(limit=limit, sort=sort, desc=desc)
+                assert sorted(_names(lib, "2019/07", **kw)) == \
+                    ["clip.mp4", "jul01.jpg", "jul31.jpg"]
+                assert sorted(_names(lib, UNSURE, **kw)) == unsure
+
+
+def test_both_halves_of_a_live_photo_share_the_stills_group(tmp_path):
+    lib = _gallery(tmp_path, [
+        (1, "a.jpg", "picture", "2019-07-01 10:00:00", "exif_original", 2),
+        (2, "a.mov", "video", "2022-03-03 10:00:00", "fs_mtime", 1),
+        (3, "b.jpg", "picture", "2022-03-03 10:00:00", "fs_mtime", 4),
+        (4, "b.mov", "video", "2019-08-01 10:00:00", "video_meta", 3)])
+    assert _groups(lib) == {"2019/07": 2, UNSURE: 2}
+    assert sorted(_names(lib, "2019/07", limit=1)) == ["a.jpg", "a.mov"]
+    assert sorted(_names(lib, UNSURE, limit=1)) == ["b.jpg", "b.mov"]
+
+
+def test_a_pending_move_is_listed_under_its_photos_month(tmp_path):
+    import clean_library as cl
+    import sqlite3
+    lib = _gallery(tmp_path, MIXED)
+    out, np = str(tmp_path / "out"), str(tmp_path / "np")
+    os.makedirs(np)
+    paths = [os.path.join(out, "Goa", n) for n in ("jul01.jpg", "none1.jpg")]
+    os.makedirs(os.path.dirname(paths[0]))
+    db = sqlite3.connect(cl.state_path_for(None, np, None))
+    db.execute("CREATE TABLE seen(src TEXT PRIMARY KEY, size INTEGER, "
+               "mtime REAL, verdict TEXT, label TEXT, p_photo REAL, "
+               "p_label REAL, reason TEXT, moved_to TEXT, "
+               "applied INTEGER, plan_key TEXT, excluded INTEGER DEFAULT 0)")
+    for p in paths:
+        open(p, "wb").write(b"x")
+        db.execute("INSERT INTO seen(src,size,verdict,label,applied) "
+                   "VALUES(?,1,'move','memes',0)", (p,))
+    db.commit()
+    db.close()
+    assert _groups(lib, "pending") == {"2019/07": 1, UNSURE: 1}
+    assert _names(lib, "2019/07", view="pending") == ["jul01.jpg"]
+    assert _names(lib, UNSURE, view="pending") == ["none1.jpg"]
+
+
+def test_views_without_dates_go_on_grouping_by_folder(tmp_path):
+    lib = _gallery(tmp_path, MIXED)
+    mf = pc.Manifest(str(tmp_path / "out"))
+    mf.db.execute("INSERT INTO nd(path,cluster,cluster_size) "
+                  "VALUES('/out/Goa/a.jpg',1,2)")
+    mf.commit()
+    mf.close()
+    assert _groups(lib, "neardupes") == {"/out/Goa": 1}
+
+
+def test_grouping_by_folder_is_unchanged(tmp_path):
+    lib = _gallery(tmp_path, MIXED)
+    assert [f["dir"] for f in lib.folders()["folders"]] == ["Goa"]
+    assert len(lib.page(folder="Goa")["items"]) == len(MIXED)

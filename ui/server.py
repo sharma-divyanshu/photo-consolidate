@@ -191,20 +191,22 @@ def create_app() -> FastAPI:
     def files(view: str = "library", limit: int = Query(200, ge=1, le=1000),
               cursor: str | None = None, sort: str = "date",
               desc: bool = False, kind: str | None = None,
-              q: str | None = None, folder: str | None = None):
+              q: str | None = None, folder: str | None = None,
+              group: str = "folder"):
         return library().page(view=view, limit=limit, cursor=cursor, sort=sort,
-                              desc=desc, kind=kind, q=q, folder=folder)
+                              desc=desc, kind=kind, q=q, folder=folder,
+                              group=group)
 
     @app.get("/api/folders", dependencies=[Depends(require_token)])
     def folders(view: str = "library", kind: str | None = None,
-                q: str | None = None):
-        """Every directory in the view, for the gallery's tree.
+                q: str | None = None, group: str = "folder"):
+        """Every directory (or, grouped by date, month) for the gallery's tree.
 
         Deliberately unpaged: the tree is only useful whole, and the query is
         capped server-side rather than made scrollable.
         """
         cur = jobs.current
-        return library().folders(view=view, kind=kind, q=q,
+        return library().folders(view=view, kind=kind, q=q, group=group,
                                  max_age=1.0 if (cur and cur.running)
                                  else FOLDER_TTL)
 

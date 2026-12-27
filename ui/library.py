@@ -154,6 +154,51 @@ def _dir_expr(col: str) -> str:
     return f"rtrim(rtrim({p}, replace({p}, '/', '')), '/')"
 
 
+# Grouping by date instead of by folder.  Only a month the photo itself gives
+# counts: a file whose date is merely when it was last written goes in one
+# group of its own, with those that have no date at all, rather than being
+# shown under a month that is probably just the day it was copied.
+UNCERTAIN = "Date uncertain"
+_IS_UNCERTAIN = "(ts IS NULL OR ts_source IS 'fs_mtime')"
+_OWN_GROUP = (f"CASE WHEN {_IS_UNCERTAIN} THEN '{UNCERTAIN}' "
+              "ELSE substr(ts,1,4) || '/' || substr(ts,6,2) END")
+# The moving half of a Live Photo goes wherever its still goes.
+_PAIRED_VIDEO = "(kind='video' AND pair_of IS NOT NULL)"
+DATE_GROUP = (f"CASE WHEN {_PAIRED_VIDEO} THEN IFNULL((SELECT "
+              + _OWN_GROUP.replace("ts", "s.ts")
+              + f" FROM files s WHERE s.id=files.pair_of), '{UNCERTAIN}') "
+              f"ELSE {_OWN_GROUP} END")
+
+
+def date_grouped(view: str, group: str) -> bool:
+    """Whether to group by date: asked for, and the view's rows have dates."""
+    return (group == "date" and view != ND_VIEW
+            and view not in CLASSIFY_VIEWS)
+
+
+def _date_clause(group: str):
+    """Restrict a page to one date group, as DATE_GROUP defines them.
+
+    A month is a set of ids found by a range over `ts`, which SQLite can seek
+    to.  The unary + keeps it off the `kind` index, which it would otherwise
+    prefer and which matches most of the library.
+    """
+    if group == UNCERTAIN:
+        own, params = _IS_UNCERTAIN, []
+    else:
+        month = group.replace("/", "-")
+        # '.' is the byte after '-', so this is exactly "<month>-...".
+        own = "(ts >= ? AND ts < ? AND ts_source IS NOT 'fs_mtime')"
+        params = [month + "-", month + "."]
+    videos = (f"SELECT pair_of FROM files WHERE +kind='picture' "
+              f"AND pair_of IS NOT NULL AND {own}")
+    if group == UNCERTAIN:
+        return (f"(({own} AND NOT {_PAIRED_VIDEO}) "
+                f"OR ({_PAIRED_VIDEO} AND id IN ({videos})))", params + params)
+    return (f"id IN (SELECT id FROM files WHERE {own} AND NOT {_PAIRED_VIDEO} "
+            f"UNION ALL {videos})", params + params)
+
+
 def dirname(path: str) -> str:
     """The Python twin of _dir_expr, so both sides agree on every edge case."""
     p = path.replace("\\", "/")
@@ -672,7 +717,7 @@ class Library:
 
     # -- the folder tree ---------------------------------------------------
     def folders(self, view="library", kind=None, q=None,
-                max_age: float = FOLDER_TTL) -> dict:
+                max_age: float = FOLDER_TTL, group="folder") -> dict:
         """Every directory in `view`, with how many of its files it holds.
 
         Flat: each entry is a full directory path and the client nests them.
@@ -685,7 +730,8 @@ class Library:
         it pre-grouped -- and unlike the counts it is not refetched on every
         navigation.
         """
-        key = (view, kind or "", q or "")
+        by_date = date_grouped(view, group)
+        key = (view, kind or "", q or "", by_date)
         now = time.monotonic()
         with self._lock:
             hit = self._folders.get(key)
@@ -697,14 +743,14 @@ class Library:
         elif view == ND_VIEW:
             out = self._nd_folders(q)
         elif view == "pending":
-            out = self._pending_folders(kind, q)
+            out = self._pending_folders(kind, q, by_date)
         else:
-            out = self._manifest_folders(view, kind, q)
+            out = self._manifest_folders(view, kind, q, by_date)
         with self._lock:
             self._folders[key] = (time.monotonic(), out)
         return out
 
-    def _manifest_folders(self, view, kind, q) -> dict:
+    def _manifest_folders(self, view, kind, q, by_date=False) -> dict:
         db = self.manifest
         if db is None:
             return {"folders": [], "truncated": False,
@@ -718,7 +764,9 @@ class Library:
             clauses.append("(name LIKE ? OR src LIKE ?)")
             params += [f"%{q}%", f"%{q}%"]
         col = folder_col(view)
-        if col == "dest":
+        if by_date:
+            expr = DATE_GROUP
+        elif col == "dest":
             # A row with no dest has not been placed in the library yet and has
             # no folder to sit under; the flat grid still shows it.
             clauses.append("dest IS NOT NULL AND dest <> ''")
@@ -742,17 +790,17 @@ class Library:
         """Whether this classifier database records applied/unapplied at all."""
         return bool(self.applied_only)
 
-    def _pending_folders(self, kind, q) -> dict:
+    def _pending_folders(self, kind, q, by_date=False) -> dict:
         """The union of both halves of the pending queue.
 
         A pending copy is counted under the library folder it is going to, a
         pending move under the library folder it is still sitting in -- which
         is the same place each is drawn from in the grid.
         """
-        out = self._manifest_folders("pending", kind, q)
+        out = self._manifest_folders("pending", kind, q, by_date)
         counts = {f["dir"]: f["count"] for f in out.get("folders", [])}
         for r in self._planned_rows(q):
-            d = self.lib_rel_dir(r["src"])
+            d = self._planned_group(r["src"], by_date)
             counts[d] = counts.get(d, 0) + 1
         items = sorted(counts.items())
         out["folders"] = [{"dir": display(d), "count": n}
@@ -832,18 +880,21 @@ class Library:
                 "view": view, "label": VIEWS[view][0]}
 
     def page(self, view="library", limit=200, cursor=None, sort="date",
-             desc=False, kind=None, q=None, folder=None) -> dict:
+             desc=False, kind=None, q=None, folder=None,
+             group="folder") -> dict:
+        by_date = date_grouped(view, group)
         if view in CLASSIFY_VIEWS:
             return self._classify_page(view, limit, cursor, q, folder)
         if view == ND_VIEW:
             return self._nd_page(limit, cursor, q, folder)
         if view == "pending":
-            return self._pending_page(limit, cursor, sort, desc, kind, q, folder)
+            return self._pending_page(limit, cursor, sort, desc, kind, q,
+                                      folder, by_date)
         return self._manifest_page(view, limit, cursor, sort, desc, kind, q,
-                                   folder)
+                                   folder, by_date)
 
     def _manifest_page(self, view, limit, cursor, sort, desc, kind, q,
-                       folder) -> dict:
+                       folder, by_date=False) -> dict:
         db = self.manifest
         if db is None:
             return {"items": [], "next": None,
@@ -858,7 +909,8 @@ class Library:
             base.append("(name LIKE ? OR src LIKE ?)")
             params += [f"%{q}%", f"%{q}%"]
         if folder is not None:
-            clause, extra = self._folder_clause(view, folder)
+            clause, extra = (_date_clause(folder) if by_date
+                             else self._folder_clause(view, folder))
             base.append(clause)
             params += extra
 
@@ -868,6 +920,12 @@ class Library:
                 "duration,action,dup_of,dup_tier,dest,copied,"
                 + self._excluded_col("manifest")
                 + " FROM files")
+
+        # A month is a short list of ids: fetch those and sort them.  Left to
+        # itself SQLite walks the date index from one end until it has met
+        # enough of them, which for a month at the far end is all of it.
+        key_col = f"+{col}" if by_date and folder not in (None, UNCERTAIN) \
+            else col
 
         def run(clauses, extra_params, order, want):
             sql = (f"{cols} WHERE {' AND '.join(c for c in clauses if c)} "
@@ -904,9 +962,9 @@ class Library:
                 cl = base + (["ts IS NOT NULL"] if "null" in phases else [])
                 pr = []
                 if key is not None:
-                    cl.append(f"({col}, id) {'<' if desc else '>'} (?, ?)")
+                    cl.append(f"({key_col}, id) {'<' if desc else '>'} (?, ?)")
                     pr += [key, last_id]
-                got, more = run(cl, pr, f"{col} {d}, id {d}", want)
+                got, more = run(cl, pr, f"{key_col} {d}, id {d}", want)
 
             rows += got
             if more:
@@ -1023,7 +1081,7 @@ class Library:
                 "view": ND_VIEW, "label": VIEWS[ND_VIEW][0]}
 
     # -- the pending queue -------------------------------------------------
-    def _planned_rows(self, q=None, folder=None) -> list:
+    def _planned_rows(self, q=None, folder=None, by_date=False) -> list:
         """Every classifier decision that has been made but not carried out.
 
         Small by construction -- it is one dry run's worth of verdicts -- so it
@@ -1054,10 +1112,27 @@ class Library:
                 continue            # dealt with by hand since the plan was made
             if needle and needle not in r["src"].lower():
                 continue
-            if want is not None and self.lib_rel_dir(r["src"]) != want:
+            if want is not None and \
+                    self._planned_group(r["src"], by_date) != want:
                 continue
             out.append(r)
         return out
+
+    def _planned_group(self, path: str, by_date: bool) -> str:
+        """The folder, or the date group, a planned move is listed under.
+
+        The classifier records no dates, so those come from the manifest row
+        whose place in the library this is.
+        """
+        d = self.lib_rel_dir(path)
+        if not by_date:
+            return d
+        name = path.replace("\\", "/").rpartition("/")[2]
+        db = self.manifest
+        r = db and db.execute(
+            f"SELECT {DATE_GROUP} FROM files WHERE dest=?",
+            (f"{d}/{name}" if d else name,)).fetchone()
+        return r[0] if r else UNCERTAIN
 
     def lib_rel_dir(self, path: str) -> str:
         """A planned file's folder in the same spelling `files.dest` uses.
@@ -1076,7 +1151,8 @@ class Library:
             return d[len(root):].strip("/")
         return d
 
-    def _pending_page(self, limit, cursor, sort, desc, kind, q, folder) -> dict:
+    def _pending_page(self, limit, cursor, sort, desc, kind, q, folder,
+                      by_date=False) -> dict:
         """Everything a confirm would act on: pending copies and pending moves.
 
         Two different operations out of two different databases, in one view,
@@ -1092,7 +1168,7 @@ class Library:
         phase, _, rest = (cursor or "").partition("|")
         items, nxt = [], None
         if phase != "copy":
-            rows = self._planned_rows(q, folder)
+            rows = self._planned_rows(q, folder, by_date)
             if phase == "plan" and rest:
                 rows = [r for r in rows if r["src"] > rest]
             page = rows[:limit]
@@ -1109,7 +1185,8 @@ class Library:
             rest = ""               # the copies start from their beginning
 
         copies = self._manifest_page("pending", max(1, limit - len(items)),
-                                     rest or None, sort, desc, kind, q, folder)
+                                     rest or None, sort, desc, kind, q, folder,
+                                     by_date)
         items += copies.get("items", [])
         nxt = f"copy|{copies['next']}" if copies.get("next") else None
         out = {"items": items, "next": nxt, "view": "pending",
