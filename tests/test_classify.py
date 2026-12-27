@@ -386,6 +386,84 @@ def test_imap_bounded_does_not_wait_for_queued_work_when_abandoned():
 
 
 # --------------------------------------------------------------------------
+# the model's input, and what a file's own name says
+# --------------------------------------------------------------------------
+def _fake_clf(crop_size=None, size=None):
+    ip = types.SimpleNamespace(crop_size=crop_size, size=size)
+    return types.SimpleNamespace(proc=types.SimpleNamespace(image_processor=ip))
+
+
+def test_the_default_model_is_siglip_2():
+    assert cl.PLAN_DEFAULTS["model"] == "google/siglip2-so400m-patch14-384"
+
+
+def test_the_crop_is_read_from_every_shape_of_size_the_processors_use():
+    """Falling back to 224 for a 384-pixel model would quietly feed it
+    upscaled thumbnails, and nothing would fail."""
+    obj = types.SimpleNamespace(height=384, width=384, shortest_edge=None)
+    crop = cl.Classifier._crop_size
+    assert crop(_fake_clf(size={"height": 384, "width": 384})) == 384
+    assert crop(_fake_clf(size=obj)) == 384
+    assert crop(_fake_clf(crop_size={"height": 224, "width": 224},
+                          size={"shortest_edge": 256})) == 224
+    assert crop(_fake_clf()) == 224
+
+
+def test_siglip_text_is_padded_and_lowercased_the_way_it_was_trained():
+    texts, kw = cl.text_inputs("siglip", ["A QR code"])
+    assert texts == ["a qr code"]
+    assert kw["padding"] == "max_length" and kw["max_length"] == 64
+    texts, kw = cl.text_inputs("clip", ["A QR code"])
+    assert texts == ["A QR code"] and kw == {"padding": True}
+
+
+def test_a_file_named_screenshot_is_reviewed_when_the_model_would_keep_it():
+    for name in ("Screenshot_20240101_1200.jpg", "Screenshot 2024.png",
+                 "Screen Shot 2019-01-01 at 10.00.png", "screenshot.png"):
+        kept = cl.Verdict(cl.VERDICT_KEEP, "memes", 0.95, 0.03, "photo score")
+        v = cl.heed_name(os.path.join("lib", "2024", name), kept)
+        assert (v.verdict, v.label) == (cl.VERDICT_REVIEW, "screenshots"), name
+        assert v.p_photo == 0.95 and "name" in v.reason
+
+
+def test_the_name_rule_only_ever_overrules_a_keep():
+    moved = cl.Verdict(cl.VERDICT_MOVE, "memes", 0.01, 0.9, "r")
+    assert cl.heed_name("Screenshot_1.png", moved).verdict == cl.VERDICT_MOVE
+    assert cl.heed_name("Screenshot_1.png", moved).label == "memes"
+    for name in ("IMG-20240101-WA0001.jpg", "my screenshot.jpg",
+                 os.path.join("Screenshots", "a.jpg")):
+        kept = cl.Verdict(cl.VERDICT_KEEP, "", 0.95, 0.0, "r")
+        assert cl.heed_name(name, kept).verdict == cl.VERDICT_KEEP, name
+
+
+def test_a_run_applies_the_name_rule(tmp_path, monkeypatch):
+    from PIL import Image
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for n in ("Screenshot_1.png", "IMG_1.png"):
+        Image.new("RGB", (32, 32)).save(lib / n)
+
+    class Sure:
+        """A model that calls everything a photograph."""
+        crop = 32
+
+        def __init__(self, *a):
+            pass
+
+        def probs(self, images):
+            return [None] * len(images)
+
+        def score(self, _p):
+            return 0.99, "memes", 0.01
+
+    monkeypatch.setattr(cl, "Classifier", Sure)
+    assert cl.main(["-i", str(lib), "--nonphoto-dir", str(tmp_path / "np"),
+                    "--review-dir", str(tmp_path / "rv"), "--apply"]) == 0
+    assert (lib / "IMG_1.png").exists()
+    assert (tmp_path / "rv" / "screenshots" / "Screenshot_1.png").exists()
+
+
+# --------------------------------------------------------------------------
 # the plan
 #
 # A dry run records its decisions so the confirmed run can move files instead of

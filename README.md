@@ -47,7 +47,8 @@ line.
    See [Importing from a phone or camera](#importing-from-a-phone-or-camera).
 5. *Optional:* **Split non-photos** → read the plan → **Confirm**. This needs
    the classifier: `PhotoLibrary.bat --classify`, or
-   `pip install -r requirements-classify.txt` (~2.5 GB).
+   `pip install -r requirements-classify.txt` (~2.5 GB). The first run also
+   downloads the model, about 4.2 GB.
 
 Nothing is written until you confirm. The same from the command line:
 
@@ -555,7 +556,7 @@ Both destinations are foldered by verdict (`screenshots/`, `memes/`,
 ### How it avoids false tags
 
 A zero-shot classifier forced to pick a winner will mis-file real photographs.
-Four things push against that:
+Five things push against that:
 
 1. **A camera-EXIF fast path.** `Make`, `Model`, `FNumber`, `FocalLength`, GPS
    and friends mean keep, without consulting the model at all. A meme that
@@ -575,9 +576,30 @@ Four things push against that:
    read as non-photo. A home video has dark or blurry frames that a classifier
    will call a screenshot; a majority vote over three frames turns two such
    frames into a moved holiday video.
+5. **The file's own name.** A picture whose name starts with "Screenshot" goes to
+   review when the model would have kept it. Screenshots of photos and paused
+   videos look like photographs, and no model tried could tell them apart.
 
 Raise `--move-below` to move more aggressively, at the cost of more false calls.
 Read the report first.
+
+### The model
+
+The default is Google's SigLIP 2 (`google/siglip2-so400m-patch14-384`). On a
+sample of 2,847 images from one library, against the small CLIP model used
+before:
+
+| | CLIP ViT-B/32 | SigLIP 2 So400m |
+|---|---|---|
+| Camera photos sent to review or moved | 8.9% | 4.8% |
+| Files named "Screenshot" moved out | 71.9% | 76.9% |
+| Other pictures sent to review | 16.5% | 11.9% |
+| Images scored per second (RX 7800 XT) | 870 | 21 |
+
+It needs about 5 GB of graphics memory at the default `--batch 32`. Without a
+capable GPU, use the old model from the command line with
+`--model openai/clip-vit-base-patch32`. Changing the model does not re-judge
+files that have already been sorted; `--rescan` does.
 
 ### The plan is kept, so the model runs once
 
@@ -750,9 +772,10 @@ is what makes that safe.
 
 ### Speed
 
-The work is mostly *decoding*, not the model. A 48-megapixel JPEG decoded in
-full and then resized to the 224-pixel square CLIP actually looks at costs more,
-per file, than the forward pass does. Four things follow from that:
+With the default model, most of the time goes on the model itself. With the small
+CLIP model it is mostly *decoding*: a 48-megapixel JPEG decoded in full and then
+resized to the 224-pixel square CLIP looks at costs more, per file, than the
+forward pass does. Four things follow from that:
 
 * **Files are decoded on a pool of threads**, one batch ahead of the model, so
   decoding and the GPU overlap instead of taking turns. `--jobs` sets the thread
@@ -766,7 +789,7 @@ per file, than the forward pass does. Four things follow from that:
   photograph score by 0.0004 on average — far below any threshold that matters.
 
 Together, about **13× faster** on a 600-file library (27 → 355 files/s on an
-M-series GPU). The reduced-scale decode is the only change that moves verdicts
+M-series GPU, measured with the small CLIP model). The reduced-scale decode is the only change that moves verdicts
 at all: it shifts the photograph score by ~0.005 on average, which flips only
 files already sitting within a rounding error of `--move-below`, and flips them
 towards review rather than towards being moved.

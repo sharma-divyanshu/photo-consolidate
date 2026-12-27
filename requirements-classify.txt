@@ -11,5 +11,6 @@ torch>=2.0
 # normalise a batch, several times faster than the PIL/numpy path it falls back
 # to.  Without it everything still runs, just slower.
 torchvision>=0.15
-transformers>=4.30
+# 4.49 is the first release that knows SigLIP 2, the default model.
+transformers>=4.49
 opencv-python>=4.8

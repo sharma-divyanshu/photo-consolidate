@@ -26,6 +26,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -130,6 +131,10 @@ CAMERA_TAGS = {
 
 VERDICT_KEEP, VERDICT_REVIEW, VERDICT_MOVE = "keep", "review", "move"
 
+# What phones and computers call a screenshot.  Anchored to the start: a name
+# somebody typed can mention a screenshot without being one.
+SCREENSHOT_NAME = re.compile(r"screen[ _-]?shot", re.IGNORECASE)
+
 # --------------------------------------------------------------------------
 # the plan
 #
@@ -149,7 +154,7 @@ VERDICT_KEEP, VERDICT_REVIEW, VERDICT_MOVE = "keep", "review", "move"
 STATE_NAME = ".photo_classify.sqlite"
 
 PLAN_DEFAULTS = {
-    "model": "openai/clip-vit-base-patch32",
+    "model": "google/siglip2-so400m-patch14-384",
     "frames": 3,
     "keep_above": 0.60,
     "move_below": 0.10,
@@ -173,6 +178,7 @@ def plan_key(settings):
         "photo": list(PHOTO_PROMPTS),
         "nonphoto": {k: list(v) for k, v in NONPHOTO_PROMPTS.items()},
         "templates": list(TEMPLATES),
+        "name_rule": SCREENSHOT_NAME.pattern,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
@@ -423,13 +429,25 @@ def camera_exif_tag(path):
 # --------------------------------------------------------------------------
 # the model
 # --------------------------------------------------------------------------
+def text_inputs(model_type, prompts):
+    """-> (prompts, tokenizer keywords) the way this kind of model expects.
+
+    SigLIP was trained on lower-case text padded to a fixed 64 tokens.  Give it
+    anything else and it still answers, only worse, with no error to say so.
+    """
+    if model_type.startswith("siglip"):
+        return ([p.lower() for p in prompts],
+                {"padding": "max_length", "max_length": 64, "truncation": True})
+    return list(prompts), {"padding": True}
+
+
 class Classifier:
     def __init__(self, model_id, device=None, batch=32):
         import torch
-        from transformers import CLIPModel, CLIPProcessor
+        from transformers import AutoModel, AutoProcessor
         self.torch = torch
         self.device = device or self._pick_device(torch)
-        # Half precision on an accelerator: CLIP is inference-only here and the
+        # Half precision on an accelerator: this is inference-only here and the
         # verdict only has to survive a softmax against 30-odd prompts, which
         # fp16 does with room to spare.  It roughly halves both the memory
         # traffic and the time.  CPU stays fp32 -- fp16 on CPU is slower.
@@ -440,7 +458,10 @@ class Classifier:
             torch.backends.cudnn.benchmark = True
         log(f"[model] loading {model_id} on {self.device} ({self.dtype})".replace(
             "torch.", ""))
-        self.model = (CLIPModel.from_pretrained(model_id)
+        if not self._is_downloaded(model_id):
+            log("[model] not on this computer yet, downloading it first "
+                "(about 4.2 GB for the default model, once only)")
+        self.model = (AutoModel.from_pretrained(model_id)
                       .to(self.device, dtype=self.dtype).eval())
         self.model.requires_grad_(False)
         # The torchvision image processor is several times quicker than the
@@ -450,7 +471,7 @@ class Classifier:
         # installed, transformers falls back on its own and this still works.
         for kw in ({"backend": "torchvision"}, {"use_fast": True}, {}):
             try:
-                self.proc = CLIPProcessor.from_pretrained(model_id, **kw)
+                self.proc = AutoProcessor.from_pretrained(model_id, **kw)
                 break
             except (TypeError, ValueError):
                 continue
@@ -462,6 +483,19 @@ class Classifier:
             self.labels += [(verdict, p) for p in prompts]
         self.groups = [g for g, _ in self.labels]
         self._encode_text()
+
+    @staticmethod
+    def _is_downloaded(model_id):
+        """False only when it is certain the weights have yet to be fetched."""
+        if os.path.isdir(model_id):
+            return True
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            return any(isinstance(try_to_load_from_cache(model_id, f), str)
+                       for f in ("model.safetensors", "pytorch_model.bin",
+                                 "model.safetensors.index.json"))
+        except Exception:
+            return True
 
     @staticmethod
     def _features(out):
@@ -488,8 +522,11 @@ class Classifier:
         ip = getattr(self.proc, "image_processor", self.proc)
         for attr in ("crop_size", "size"):
             v = getattr(ip, attr, None)
-            if isinstance(v, dict):
-                v = v.get("shortest_edge") or v.get("height") or v.get("width")
+            # A dict in transformers 4, an object with the same names in 5.
+            get = (v.get if isinstance(v, dict)
+                   else lambda k, v=v: getattr(v, k, None))
+            if v is not None and not isinstance(v, int):
+                v = get("shortest_edge") or get("height") or get("width")
             if isinstance(v, int) and v > 0:
                 return v
         return 224
@@ -510,12 +547,18 @@ class Classifier:
         same work repeated tens of thousands of times.
         """
         torch = self.torch
+        kind = self.model.config.model_type
         feats = []
         with torch.inference_mode():
             for _, prompt in self.labels:
                 variants = [t.format(prompt) for t in TEMPLATES]
-                inp = self.proc(text=variants, return_tensors="pt",
-                                padding=True).to(self.device)
+                texts, kw = text_inputs(kind, variants)
+                ids = self.proc.tokenizer(texts, return_tensors="pt", **kw)
+                inp = {k: ids[k].to(self.device)
+                       for k in ("input_ids", "attention_mask") if k in ids}
+                if kind.startswith("siglip"):
+                    # Trained without a mask: the padding is part of the input.
+                    inp.pop("attention_mask", None)
                 f = self._features(self.model.get_text_features(**inp)).float()
                 f = f / f.norm(dim=-1, keepdim=True)
                 f = f.mean(dim=0)
@@ -573,6 +616,21 @@ def decide(p_photo, label, p_label, args):
                    f"and {args.keep_above}")
 
 
+def heed_name(path, v):
+    """Send a file named like a screenshot to review if the model would keep it.
+
+    Every model tried keeps about one in eight of them: a screenshot of a photo
+    or a paused video looks like a photograph, because most of it is one.  The
+    name settles what the pixels cannot.  Review rather than move, since it may
+    still be a picture worth keeping.
+    """
+    if v.verdict != VERDICT_KEEP or not SCREENSHOT_NAME.match(
+            os.path.basename(path)):
+        return v
+    return Verdict(VERDICT_REVIEW, "screenshots", v.p_photo, v.p_label,
+                   f"named like a screenshot, though {v.reason}")
+
+
 # --------------------------------------------------------------------------
 # reading files
 #
@@ -585,8 +643,8 @@ def decide(p_photo, label, p_label, args):
 def shrink(im, crop):
     """Downscale so the shortest edge is `crop`, the way the processor would.
 
-    Bicubic and shortest-edge is exactly what CLIPImageProcessor does next, so
-    doing it here changes the tensor by rounding only -- and does it in a worker
+    Shortest-edge is what CLIP's processor does next, and SigLIP's squashes to
+    a square from there, so doing it here changes the tensor by rounding only -- and does it in a worker
     thread, on an image that is already a fraction of its original size.
     """
     w, h = im.size
@@ -1028,7 +1086,7 @@ def run(args):
                 s = [clf.score(p) for p in scored[at:at + len(imgs)]]
                 at += len(imgs)
                 if item[1] in PICTURE_EXTS:
-                    v = (decide(*s[0], args) if s else
+                    v = (heed_name(item[0], decide(*s[0], args)) if s else
                          Verdict(VERDICT_KEEP, "", 0.0, 0.0,
                                  "no image could be decoded"))
                 else:
@@ -1190,7 +1248,10 @@ def build_parser():
                         "(default: one per core, capped at 8).  --jobs 1 "
                         "decodes serially, which is slower but attributes "
                         "decoder warnings to an exact file")
-    p.add_argument("--model", default=PLAN_DEFAULTS["model"])
+    p.add_argument("--model", default=PLAN_DEFAULTS["model"],
+                   help="a CLIP or SigLIP model from Hugging Face (default "
+                        "%(default)s; openai/clip-vit-base-patch32 is far "
+                        "smaller and quicker, and less accurate)")
     p.add_argument("--device", help="cuda / mps / cpu (default: best available)")
     p.add_argument("--state", help="resume database "
                                    "(default: <report-dir>/.photo_classify.sqlite)")
