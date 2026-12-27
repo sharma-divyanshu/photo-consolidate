@@ -15,6 +15,8 @@ line.
   a drive work everywhere.
 - **One library, sorted by date.** Everything is filed into `YYYY/MM/` folders,
   dated from EXIF, then the filename, then the file's own timestamp.
+- **Or in its original folders.** Leave every photo in the folder it was found
+  in, and browse by year and month in the gallery instead.
 - **Duplicates collapsed by content, not name.** It catches identical files, the
   same image re-saved with different metadata, and same-named copies that look
   the same. The best copy of each is kept.
@@ -65,7 +67,9 @@ python clean_library.py -i D:\Photos --nonphoto-dir D:\NonPhotos --review-dir D:
 
 1. **Copies** every photo and video from Source into `Output/YYYY/MM/`, dated
    from EXIF, then the filename, then the file's timestamp. Files with no
-   usable date go to `Output/unclassified/<their original folder>/`.
+   usable date go to `Output/unclassified/<their original folder>/`. With
+   [Keep original folders](#keeping-the-original-folders) on, everything stays
+   in the folders it had in Source instead.
 2. **Drops duplicates** across the whole backup — identical files, and the same
    image re-saved with different metadata — keeping the best copy of each.
 3. **Reports near-duplicates** (resized or recompressed copies) for you to
@@ -174,6 +178,15 @@ folder it was found in for Source, Duplicates and the rest. Directories that hol
 one another are drawn as a single row, and a folder's thumbnails are only
 fetched once you scroll to it, so expanding everything stays cheap.
 
+**Group by date** draws the same tree by year and month, whichever way the
+library is laid out on disk. It goes by the date the photo itself gives: EXIF,
+the video's own date, or one in the filename. A photo with only a file timestamp
+to go on, or nothing at all, is listed under **Date uncertain** instead of under
+a month that may just be when it was copied. Dates are read by the first Dedup &
+consolidate plan, so after a bare scan everything is still uncertain. Live
+Photo videos sit with their stills. Non-photos, Manual review and Near
+duplicates have no dates and stay grouped by folder.
+
 **Actions** run the same command line the rest of this README describes; the
 window shows the exact command it ran. Anything that writes is two steps:
 
@@ -216,6 +229,7 @@ changed.
 |---|---|
 | `--apply` | actually write files (default is a dry run) |
 | `--workers N` | parallel readers. **Default 2** — right for a spinning USB drive, where more threads cause seek thrashing. Use 8+ on an SSD. |
+| `--keep-folders` | keep the folders files were found in instead of sorting into `YYYY/MM/`. See [below](#keeping-the-original-folders). |
 | `--no-verify` | skip re-reading each copied file to confirm its hash. Roughly halves write-phase I/O; also removes the only check that catches a failing drive. |
 | `--deep-pixel` | tier-2 dedup also fully decodes non-JPEG/PNG pictures. Slow. |
 | `--no-name-match` | do not collapse same-named pictures that also look the same (tier 3). |
@@ -223,7 +237,7 @@ changed.
 | `--recheck` | discard every cached hash and recompute from scratch |
 | `--distance N` | `near-dupes` perceptual distance, default 8 |
 
-`import` takes `--apply` and `--no-live-pairs` from the table above, and:
+`import` takes `--apply`, `--keep-folders` and `--no-live-pairs` from the table above, and:
 
 | flag | meaning |
 |---|---|
@@ -256,6 +270,31 @@ D:\Photos\
 ├─ .photo_consolidate.sqlite
 └─ report_*.csv, report_summary.txt
 ```
+
+## Keeping the original folders
+
+Some photos have no date that can be recovered. The file's own timestamp is then
+the last thing to go on, and it is often just the day the file was copied, which
+files the photo under the wrong month. **Settings → Consolidation → Keep original
+folders** (`--keep-folders`) leaves dates out of it:
+
+```
+Source\Trips\Goa\IMG_0042.jpg   ->   D:\Photos\Trips\Goa\IMG_0042.jpg
+```
+
+- `unclassified/` is not used; undated files stay in their folder like the rest.
+- Duplicates still collapse to one copy, which stays in its own folder. A photo
+  that was in two folders is therefore found in only one of them;
+  `report_duplicates.csv` says which.
+- An import into the library goes under `<device name>/<folders on the device>/`,
+  or, when it also goes into Source, at the same path as the Source copy.
+- Folder paths are kept however deep they are. Past 240 characters in all, the
+  file name is shortened, to no less than 16 characters.
+- It affects files not copied yet, from the next plan on. Files already in the
+  library are never moved, so to have all of it in the original folders,
+  consolidate into a new Output folder.
+
+To browse by date, use **Group by date** in the gallery.
 
 ## How a date is chosen
 
@@ -484,7 +523,7 @@ copied twice.
   is changed or replaced. If a name is taken by a different file, the new one
   gets the usual `_a3f9c1` content suffix.
 - **Into the library** files each photo into `YYYY/MM/`, dated exactly as Dedup
-  & consolidate dates it. Live Photo videos go with their stills, and sidecars
+  & consolidate dates it, or [keeps the folders](#keeping-the-original-folders). Live Photo videos go with their stills, and sidecars
   follow their pictures.
 
 With both ticked, the library records the Source copy as the file's source, so

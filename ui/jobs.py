@@ -45,6 +45,8 @@ def _common(cfg: dict) -> list[str]:
         args.append("--no-live-pairs")
     if not cfg.get("name_match", True):
         args.append("--no-name-match")
+    if cfg.get("keep_folders"):
+        args.append("--keep-folders")
     return args
 
 
@@ -144,6 +146,8 @@ def build_command(action: str, cfg: dict, apply: bool,
             cmd.append("--to-library")
         if not cfg.get("live_pairs", True):
             cmd.append("--no-live-pairs")
+        if cfg.get("keep_folders"):
+            cmd.append("--keep-folders")
         if apply:
             cmd.append("--apply")
         return cmd

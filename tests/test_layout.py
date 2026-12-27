@@ -283,3 +283,15 @@ def test_grouping_by_folder_is_unchanged(tmp_path):
     lib = _gallery(tmp_path, MIXED)
     assert [f["dir"] for f in lib.folders()["folders"]] == ["Goa"]
     assert len(lib.page(folder="Goa")["items"]) == len(MIXED)
+
+
+def test_the_app_passes_the_setting_on():
+    from ui import config
+    from ui.jobs import build_command
+    cfg = dict(config.DEFAULTS, source_dir="/s", output_dir="/o",
+               device_path="/card", device_name="Phone")
+    for action in ("consolidate", "import"):
+        for apply in (False, True):
+            assert KEEP not in build_command(action, cfg, apply=apply)
+            assert KEEP in build_command(action, dict(cfg, keep_folders=True),
+                                         apply=apply)

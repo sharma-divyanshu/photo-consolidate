@@ -65,7 +65,8 @@ async function loadViews() {
       li.className = v.key === state.view ? "active" : "";
       li.title = VIEW_HINTS[v.key] || "";
       li.innerHTML = `<span>${v.label}</span><span class="n">${fmtNum(v.count)}</span>`;
-      li.onclick = () => { state.view = v.key; loadViews(); resetGrid(); };
+      li.onclick = () => { state.view = v.key; loadViews(); applyMode();
+                           resetGrid(); };
       ul.appendChild(li);
     }
     host.appendChild(ul);
@@ -471,8 +472,8 @@ new IntersectionObserver((es) => { if (es[0].isIntersecting) loadMore(); },
   { root: $("#gridwrap"), rootMargin: "600px" }).observe($("#sentinel"));
 
 ["#kind", "#sort", "#desc"].forEach((s) => $(s).onchange = resetGrid);
-$("#treemode").onchange = () => { tree.on = $("#treemode").checked;
-                                  applyMode(); resetGrid(); };
+$("#group").onchange = () => { tree.want = $("#group").value;
+                               applyMode(); resetGrid(); };
 $("#btn-expand").onclick = () => setAllOpen(true);
 $("#btn-collapse").onclick = () => setAllOpen(false);
 let qt; $("#q").oninput = () => { clearTimeout(qt); qt = setTimeout(resetGrid, 300); };
@@ -491,6 +492,8 @@ let qt; $("#q").oninput = () => { clearTimeout(qt); qt = setTimeout(resetGrid, 3
 // is loaded.
 const tree = {
   on: false,
+  want: "",          // the grouping picked: "", "folder" or "date"
+  by: "",            // the one in effect, which the view can narrow
   open: new Set(),   // dirs the user has expanded; survives a filter change
   ctl: new Map(),    // dir -> { node, setOpen }, for expand/collapse all
   panes: new Map(),  // dir -> the paging state of one folder's own files
@@ -498,7 +501,18 @@ const tree = {
   io: null,
 };
 
+// These list files the classifier or the near-duplicate pass knows only by
+// path, so there is no date to group them by.
+const UNDATED_VIEWS = new Set(["nonphotos", "review", "neardupes"]);
+
 function applyMode() {
+  // A view with no dates shows folders meanwhile; the pick itself is kept, and
+  // applies again on the way back to a view that has them.
+  const dated = !UNDATED_VIEWS.has(state.view);
+  tree.by = tree.want === "date" && !dated ? "folder" : tree.want;
+  $("#group").value = tree.by;
+  $("#group option[value=date]").disabled = !dated;
+  tree.on = !!tree.by;
   const on = tree.on;
   $("#foldertree").classList.toggle("hidden", !on);
   $("#grid").classList.toggle("hidden", on);
@@ -635,7 +649,7 @@ function setAllOpen(open) {
 }
 
 function filterParams() {
-  const p = new URLSearchParams({ view: state.view });
+  const p = new URLSearchParams({ view: state.view, group: tree.by });
   if ($("#kind").value) p.set("kind", $("#kind").value);
   if ($("#q").value.trim()) p.set("q", $("#q").value.trim());
   return p;
@@ -650,13 +664,15 @@ async function loadTree() {
 
   const host = $("#foldertree");
   host.innerHTML = "";
-  $("#gridcount").textContent = "reading folders…";
+  const byDate = tree.by === "date";
+  $("#gridcount").textContent = byDate ? "reading dates…" : "reading folders…";
 
   let data;
   try { data = await api(`/api/folders?${filterParams()}`); }
   catch (e) { return treeEmpty(e.message); }
   if (data.error) return treeEmpty(data.error);
-  if (!data.folders.length) return treeEmpty("No folders here yet.");
+  if (!data.folders.length) return treeEmpty(
+    byDate ? "Nothing here yet." : "No folders here yet.");
 
   const root = buildNodes(data.folders);
   tree.roots = root.kidList;
@@ -667,7 +683,8 @@ async function loadTree() {
 
   const f = data.folders.length;
   $("#gridcount").textContent =
-    `${fmtNum(f)}${data.truncated ? "+" : ""} folder${f === 1 ? "" : "s"} · `
+    `${fmtNum(f)}${data.truncated ? "+" : ""} ${
+      byDate ? "group" : "folder"}${f === 1 ? "" : "s"} · `
     + `${fmtNum(root.total)} files`
     + (data.truncated ? " · too many folders to show them all" : "");
 }
@@ -1286,7 +1303,10 @@ function planHtml(action, r, done) {
     add("Bytes to write", fmtBytes(r.write_bytes), true);
     add("Duplicates collapsed", fmtNum(r.duplicates));
     add("Space saved by dedup", fmtBytes(r.saved_bytes));
-    add("Undated → unclassified", fmtNum(r.unclassified));
+    add(r.layout === "folders" ? "No usable date" : "Undated → unclassified",
+        fmtNum(r.unclassified));
+    add("Library folders", r.layout === "folders"
+      ? "Original folders" : "Year and month");
     add("Sidecars following", fmtNum(r.sidecars));
     if (r.missing) add("Gone from source", fmtNum(r.missing));
     if (r.errors) add("Errors logged", fmtNum(r.errors));
@@ -1351,7 +1371,7 @@ const DIRS = [
   ["review_dir", "Review", "Anything the classifier is unsure about."],
 ];
 const NUMS = ["workers", "keep_above", "move_below", "frames"];
-const BOOLS = ["verify", "live_pairs", "name_match", "deep_pixel",
+const BOOLS = ["keep_folders", "verify", "live_pairs", "name_match", "deep_pixel",
                "import_to_source", "import_to_library", "import_keep_folders"];
 // The chosen device: picked, never typed, so it lives here rather than in an
 // input.  device_id is empty when device_path is an ordinary folder.
@@ -1586,7 +1606,8 @@ async function showImportPlan(r) {
         cfg.import_keep_folders ? "\\…" : ""}</div>
       <label class="check"><input type="checkbox" id="imp-lib" ${
         cfg.import_to_library ? "checked" : ""}> Into the library</label>
-      <div class="path">${escapeHtml(cfg.output_dir || "")}\\YYYY\\MM\\…</div>
+      <div class="path">${escapeHtml(cfg.output_dir || "")}\\${
+        cfg.keep_folders ? "" : "YYYY\\MM\\"}…</div>
     </div>${iphone}
     <p class="hint">${nothing ? "Nothing new to bring in."
       : "Nothing has been copied yet. Files the library already has are "

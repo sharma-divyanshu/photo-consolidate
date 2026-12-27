@@ -31,7 +31,7 @@ the library does not already have. Shows a plan first.">Import from device</butt
     <button class="act" data-action="scan"
             title="Read the source and record what is there. Changes nothing.">Scan source</button>
     <button class="act primary" data-action="consolidate"
-            title="Build the dated library, collapsing tier-1 (identical bytes) and
+            title="Build the library, collapsing tier-1 (identical bytes) and
 tier-2 (same image, different metadata) duplicates. Shows a plan first.">Dedup &amp; consolidate</button>
     <button class="act" data-action="classify"
             title="Move memes, screenshots and documents out of the library, and
@@ -62,7 +62,13 @@ every picture in the library.">Find near-duplicates</button>
           <option value="path">Sort by path</option>
         </select>
         <label class="check"><input type="checkbox" id="desc"> Newest first</label>
-        <label class="check"><input type="checkbox" id="treemode"> Group by folder</label>
+        <select id="group" title="Group the files. By date uses the date each
+photo itself gives; ones with only a file date to go on
+are listed under Date uncertain.">
+          <option value="">No grouping</option>
+          <option value="folder">Group by folder</option>
+          <option value="date">Group by date</option>
+        </select>
         <input type="search" id="q" placeholder="Search name or path">
       </div>
     </aside>
@@ -126,7 +132,8 @@ folders here. Empty: Source\&lt;device name&gt;.">Import into</label>
       Keep the device's own subfolders (off: every file straight into the
       folder, the way Windows Photos copies)</label>
     <label class="check"><input type="checkbox" id="import_to_library">
-      Into the library — sorted into year and month folders</label>
+      Into the library — sorted into year and month folders, or in the
+      device's own if <em>Keep original folders</em> is on</label>
 
     <h2>Consolidation</h2>
     <div class="row">
@@ -135,6 +142,10 @@ folders here. Empty: Source\&lt;device name&gt;.">Import into</label>
         <span class="hint">2 suits a spinning USB drive; use 8+ on an SSD.</span>
       </label>
     </div>
+    <label class="check" title="Affects files not copied yet, from the next
+plan. Files already in the library stay where they are.">
+      <input type="checkbox" id="keep_folders">
+      Keep original folders (off: sort into year and month folders)</label>
     <label class="check"><input type="checkbox" id="verify">
       Verify every copy by re-reading it</label>
     <label class="check"><input type="checkbox" id="live_pairs">

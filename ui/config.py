@@ -22,6 +22,8 @@ DEFAULTS = {
     "deep_pixel": False,
     "live_pairs": True,
     "name_match": True,
+    # Off: sort into YYYY/MM.  On: keep the folders files were found in.
+    "keep_folders": False,
     "distance": 8,
     "keep_above": 0.60,
     "move_below": 0.10,
