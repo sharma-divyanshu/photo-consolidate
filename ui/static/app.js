@@ -661,6 +661,9 @@ async function loadTree() {
     for (const e of es) if (e.isIntersecting) loadFolder(e.target.dataset.dir);
   }, { root: $("#gridwrap"), rootMargin: "400px" });
   tree.ctl.clear(); tree.panes.clear(); tree.roots = [];
+  // A reply that arrives after the view or grouping has changed again belongs
+  // to a tree nobody is looking at; drawing it would add it to the new one.
+  const io = tree.io;
 
   const host = $("#foldertree");
   host.innerHTML = "";
@@ -669,7 +672,8 @@ async function loadTree() {
 
   let data;
   try { data = await api(`/api/folders?${filterParams()}`); }
-  catch (e) { return treeEmpty(e.message); }
+  catch (e) { return io === tree.io && tree.on && treeEmpty(e.message); }
+  if (io !== tree.io || !tree.on) return;
   if (data.error) return treeEmpty(data.error);
   if (!data.folders.length) return treeEmpty(
     byDate ? "Nothing here yet." : "No folders here yet.");
