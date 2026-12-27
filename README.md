@@ -285,7 +285,8 @@ Source\Trips\Goa\IMG_0042.jpg   ->   D:\Photos\Trips\Goa\IMG_0042.jpg
 - `unclassified/` is not used; undated files stay in their folder like the rest.
 - Duplicates still collapse to one copy, which stays in its own folder. A photo
   that was in two folders is therefore found in only one of them;
-  `report_duplicates.csv` says which.
+  `report_duplicates.csv` says which. Between equally good copies, one outside
+  backup-style folders is [preferred](#which-copy-survives).
 - An import into the library goes under `<device name>/<folders on the device>/`,
   or, when it also goes into Source, at the same path as the Source copy.
 - Folder paths are kept however deep they are. Past 240 characters in all, the
@@ -409,6 +410,12 @@ decide for yourself.
 3. richest EXIF
 4. largest file
 5. shortest path
+
+With [Keep original folders](#keeping-the-original-folders) on, two more tests
+come before the shortest path, because the surviving copy also decides which
+folder the photo is found in: a copy already in the library wins, then one
+outside folders named like a backup or a copy ("Backup", "PhotoBackup2019",
+"Goa - Copy", "Copy of Goa", "Duplicates").
 
 EXIF richness outranks file size deliberately. Every cluster being ranked is
 already pixel-identical, so size is not a proxy for quality — it only reflects

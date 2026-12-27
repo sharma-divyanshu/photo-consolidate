@@ -126,6 +126,86 @@ def test_a_replacement_keeper_goes_in_its_own_folder(tmp_path):
     assert _tree(tmp_path / "out") == {"b/pic.jpg"}
 
 
+def _twins(src, *folders):
+    """The same picture, byte for byte, in each folder."""
+    _photo(src / folders[0] / "a.jpg", 1, "2019:07:14 10:00:00")
+    for f in folders[1:]:
+        (src / f).mkdir(parents=True)
+        (src / f / "a.jpg").write_bytes((src / folders[0] / "a.jpg").read_bytes())
+
+
+def test_backup_style_folder_names_are_recognised():
+    for yes in ("Backup", "Trips/old backups", "PhotoBackup2019", "back-up",
+                "Goa - Copy", "Goa - Copy (2)", "Copy of Goa", "goa_copy",
+                "Copies/Goa", "Duplicates"):
+        assert pc.backup_folders(yes) == 1, yes
+    for no in ("", "Trips/Goa", "Copyright", "Photocopying", "Backpacking"):
+        assert pc.backup_folders(no) == 0, no
+    assert pc.backup_folders("Backup/Goa - Copy") == 2
+
+
+def test_the_copy_outside_a_backup_folder_is_kept(tmp_path):
+    _twins(tmp_path / "src", "Backup", "Trips/Goa in the summer")
+    _planned(tmp_path, KEEP, "--apply")
+    assert _tree(tmp_path / "out") == {"Trips/Goa in the summer/a.jpg"}
+
+
+def test_a_source_that_is_itself_called_backup_changes_nothing(tmp_path):
+    root = tmp_path / "Backup"
+    _twins(root / "src", "Backup", "Trips/Goa")
+    _planned(root, KEEP, "--apply")
+    assert _tree(root / "out") == {"Trips/Goa/a.jpg"}
+
+
+def test_a_better_copy_in_a_backup_folder_still_wins(tmp_path):
+    src = tmp_path / "src"
+    _twins(src, "Backup", "Trips/Goa")
+    from PIL import Image
+    im = Image.open(str(src / "Trips/Goa/a.jpg"))
+    # The same picture data with its EXIF gone: the poorer of the two.
+    data = (src / "Trips/Goa/a.jpg").read_bytes()
+    exif = im.info["exif"]
+    im.close()
+    at = data.index(exif) - 4
+    (src / "Trips/Goa/a.jpg").write_bytes(data[:at] + data[at + 4 + len(exif):])
+    os.utime(str(src / "Trips/Goa/a.jpg"), (JAN_2015, JAN_2015))
+    _planned(tmp_path, KEEP, "--apply")
+    assert _tree(tmp_path / "out") == {"Backup/a.jpg"}
+
+
+def test_with_date_folders_the_kept_copy_is_chosen_as_before(tmp_path):
+    _twins(tmp_path / "src", "Backup", "Trips/Goa")
+    rows = _planned(tmp_path)
+    assert rows["Backup/a.jpg"]["action"] == "copy"
+
+
+def test_switching_the_option_never_copies_a_photo_twice(tmp_path):
+    _twins(tmp_path / "src", "Backup", "Trips/Goa")
+    _planned(tmp_path, "--apply")
+    _planned(tmp_path, KEEP, "--apply")
+    assert _tree(tmp_path / "out") == {"2019/07/a.jpg"}
+
+
+def test_a_replacement_keeper_also_avoids_backup_folders(tmp_path):
+    mf, args, src = _failing_keeper(tmp_path)
+    (src / "Trips").mkdir()
+    (src / "Trips" / "pic.jpg").write_bytes(b"y" * 10)
+    (src / "b").rename(src / "bak")
+    mf.db.execute("UPDATE files SET dest='a/pic.jpg' WHERE id=1")
+    mf.db.execute("UPDATE files SET src=?,parent=? WHERE id=2",
+                  (str(src / "bak" / "pic.jpg"), str(src / "bak")))
+    mf.db.execute(
+        "INSERT INTO files(id,src,parent,name,ext,size,mtime,kind,action,"
+        "copied,dup_of,dup_tier) VALUES(3,?,?,'pic.jpg','.jpg',10,1.0,"
+        "'picture','dup',0,1,1)",
+        (str(src / "Trips" / "pic.jpg"), str(src / "Trips")))
+    mf.set("layout", "folders")
+    mf.set("input_root", str(src))
+    pc.phase_apply(mf, args)
+    mf.close()
+    assert _tree(tmp_path / "out") == {"Trips/pic.jpg"}
+
+
 # --------------------------------------------------------------------------
 # importing from a device
 # --------------------------------------------------------------------------

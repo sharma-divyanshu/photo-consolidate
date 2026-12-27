@@ -1894,6 +1894,37 @@ def keeper_rank(r):
             -(r["size"] or 0), len(r["src"]), r["src"])
 
 
+# "Backup", "PhotoBackup2019", "back-up", "Goa - Copy (2)", "Copy of Goa".  The
+# short words count only when they stand alone: not "Copyright", "Photocopying".
+BACKUP_FOLDER = re.compile(
+    r"backup|(?<![a-z])(?:back[ _-]up|bak|bkp|copy|copies|duplicates?)s?(?![a-z])",
+    re.IGNORECASE)
+
+
+def backup_folders(rel_dir):
+    """How many folders of a path are named like a backup or a copy."""
+    return sum(1 for p in rel_dir.split("/") if BACKUP_FOLDER.search(p))
+
+
+def keeper_order(input_root, keep_folders):
+    """The sort key that elects a keeper, for the layout in use.
+
+    With the original folders kept, the keeper also decides which folder the
+    picture is found in, so between copies of equal quality one outside a
+    backup-style folder wins.  One already in the library comes before even
+    that: electing its twin instead would copy the same picture again.
+    """
+    if not keep_folders:
+        return keeper_rank
+
+    def rank(r):
+        *quality, length, src = keeper_rank(r)
+        rel_dir = keep_rel_dir(r["parent"], input_root) or ""
+        return (*quality, 0 if r["copied"] else 1,
+                backup_folders(rel_dir), length, src)
+    return rank
+
+
 def _fetch_ids(mf, ids, cols):
     """SELECT `cols` for an arbitrary number of ids, in safe-sized batches.
 
@@ -2109,6 +2140,8 @@ def dedup(mf: Manifest, args):
     for node in list(uf.p):
         clusters.setdefault(uf.find(node), []).append(node)
 
+    order = keeper_order(mf.get("input_root", args.input),
+                         getattr(args, "keep_folders", False))
     mf.db.execute(f"UPDATE files SET action='copy',dup_of=NULL,dup_tier=NULL "
                   f"WHERE {LIVE_MEDIA}")
     n_dups = n_t1 = n_t3 = 0
@@ -2118,8 +2151,9 @@ def dedup(mf: Manifest, args):
             continue
         rows = sorted(
             _fetch_ids(mf, members,
-                       "id,src,ts,size,width,height,exif_count,sha256,payload"),
-            key=keeper_rank)
+                       "id,src,parent,ts,size,width,height,exif_count,sha256,"
+                       "payload,copied"),
+            key=order)
         keeper = rows[0]
         for loser in rows[1:]:
             same_bytes = (sha_group.get(loser["id"]) is not None
@@ -2551,6 +2585,7 @@ def _promote_failed_keepers(mf: Manifest, args):
         taken[r["dest"].lower()] = (r["sha256"], r["src"], r["id"])
 
     keep = mf.get("layout") == "folders"
+    order = keeper_order(mf.get("input_root", ""), keep)
     promoted = []
     for k in failed:
         # A member that has itself already failed this run is not a
@@ -2566,7 +2601,7 @@ def _promote_failed_keepers(mf: Manifest, args):
             (k["id"],)).fetchall()
         if not members:
             continue
-        members = sorted(members, key=keeper_rank)
+        members = sorted(members, key=order)
         # A member already in the library (one imported from a device) is the
         # best possible replacement: the content is there, under its own name.
         in_library = [m for m in members if m["copied"] and m["dest"]]

@@ -1,6 +1,6 @@
 # Keep original folders, and group the gallery by date: design
 
-Date: 2026-12-27 · Status: draft, awaiting approval
+Date: 2026-12-27 · Status: approved and built
 
 ## Why
 
@@ -21,7 +21,7 @@ and browsing by date should come from the gallery's index instead.
 - Rearranging a library that is already copied. Files keep the names they have.
   To get the original layout throughout, consolidate into a new Output folder.
 - Editing or correcting dates.
-- Changing how dates are found or which duplicate is kept.
+- Changing how dates are found, or which duplicate is kept when sorting by date.
 
 ## Anti-goals
 
@@ -52,6 +52,9 @@ and browsing by date should come from the gallery's index instead.
 - Name clashes, sidecars and Live Photos behave as today.
 - Duplicates still collapse to one copy, in that copy's own original folder. If
   it fails to copy, its replacement goes in the replacement's own folder.
+- Between equally good duplicates, one already in the library is kept, then one
+  outside backup-style folders ("Backup", "Goa - Copy"). Added after approval,
+  at the user's request.
 - Very deep folders: the folder path is kept, and only the file name is
   shortened, never to nothing.
 - Changing the setting affects only files not yet copied, from the next plan.
