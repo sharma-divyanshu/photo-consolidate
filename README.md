@@ -1,7 +1,34 @@
 # photo_consolidate
 
 Turns a messy photo/video backup into one clean, deduplicated library sorted by
-date — and, optionally, sifts the screenshots, memes and documents out of it.
+date. It can also import new photos straight from a phone or camera, and sift
+the screenshots, memes and documents out of the library.
+
+It runs entirely on your own computer, as a desktop app or from the command
+line.
+
+## Features
+
+- **Import from a phone or camera.** Plug in a phone and copy across only the
+  photos and videos you don't already have. A replacement for importing with the
+  Windows Photos app. Phones need Windows; SD cards and cameras that show up as
+  a drive work everywhere.
+- **One library, sorted by date.** Everything is filed into `YYYY/MM/` folders,
+  dated from EXIF, then the filename, then the file's own timestamp.
+- **Duplicates collapsed by content, not name.** It catches identical files, the
+  same image re-saved with different metadata, and same-named copies that look
+  the same. The best copy of each is kept.
+- **Near-duplicate review.** Resized, recompressed and lightly cropped copies
+  are listed side by side for you to judge.
+- **Non-photo separator** *(optional)*. A classifier that runs on your machine
+  moves screenshots, memes, documents and receipts into their own folder, and
+  anything it is unsure about into a review folder.
+- **Gallery.** Browse the source, the library, the last import, duplicates and
+  anything pending, with thumbnails, search and grouping by folder.
+- **Live Photos and sidecars stay together** with the picture they belong to.
+- **Careful by default.** Every action shows a plan first, copies are verified,
+  existing files are never overwritten, and an audit checks that every photo is
+  accounted for. Interrupted runs pick up where they stopped.
 
 ## Quick start
 
@@ -194,6 +221,18 @@ changed.
 | `--no-live-pairs` | do not keep Live Photo `.MOV` halves with their stills |
 | `--recheck` | discard every cached hash and recompute from scratch |
 | `--distance N` | `near-dupes` perceptual distance, default 8 |
+
+`import` takes `--apply` and `--no-live-pairs` from the table above, and:
+
+| flag | meaning |
+|---|---|
+| `--to-library` | file new photos into the library by date |
+| `--to-source` | copy new photos into Source; needs `-i` |
+| `--source-subdir DIR` | the folder inside Source that `--to-source` copies into (default `Source/<device name>`) |
+| `--flat` | with `--to-source`, no subfolders: every file goes straight into that folder |
+| `--device-path PATH` | the folder to import from: a drive path, or a path on the phone when `--device-id` is given |
+| `--device-id ID` | the phone to read, as Windows names it. Easiest to pick in the app, which shows the command it ran |
+| `--device-name NAME` | the name the device is remembered by |
 
 Exit code is non-zero if anything was logged to `report_errors.csv` **or** if
 the audit found a file it could not account for.
@@ -420,10 +459,19 @@ not already have is copied across.
 **Choosing the device.** In **Settings → Import from a phone or camera**:
 
 - **Choose phone…** lists the phones and cameras connected over USB. Pick one,
-  then the folder your photos are in — usually `DCIM`.
+  then the folder your photos are in — usually `DCIM`. Choosing the phone's
+  whole storage also brings in WhatsApp media and downloads, along with thousands
+  of cached thumbnails and app images from folders like `.thumbnails` and
+  `Android/data`.
 - **Use a folder…** is for an SD card or a camera that shows up as a drive.
 
 The device is only ever read. Nothing on it is changed or deleted.
+
+**Before the first import**, scan the source if it already holds photos from
+this phone. The import recognises what is in the manifest, so files copied into
+Source since the last scan are otherwise treated as new. The one exception is
+an identical file with the same name in the Import into folder, which is never
+copied twice.
 
 **Where files go.** There are two checkboxes, and you can tick either or both:
 
@@ -431,9 +479,9 @@ The device is only ever read. Nothing on it is changed or deleted.
   (it must be inside Source; left empty, it is `Source/<device name>/`). Every
   file goes straight into that folder, the way Windows Photos copies, so the
   two can share a folder without doubling up; tick **Keep the device's own
-  subfolders** to keep `DCIM/100APPLE/...` instead. Nothing already in Source is changed or replaced. If a
-  name is taken by a different file, the new one gets the usual
-  `_a3f9c1` content suffix.
+  subfolders** to keep `DCIM/100APPLE/...` instead. Nothing already in Source
+  is changed or replaced. If a name is taken by a different file, the new one
+  gets the usual `_a3f9c1` content suffix.
 - **Into the library** files each photo into `YYYY/MM/`, dated exactly as Dedup
   & consolidate dates it. Live Photo videos go with their stills, and sidecars
   follow their pictures.
@@ -455,6 +503,12 @@ The manifest keeps a per-device ledger of every file checked. The next import
 only transfers files added since then, so a routine top-up reads a few files
 rather than the whole camera roll. The plan shows how many files are on the
 device, how many were already checked, and how many will be transferred.
+
+**Free space.** Files come across one at a time, and only new ones take up
+room, so you don't need space for the whole phone. Room is checked before each
+file. If a drive is about to fill up, the import stops there and keeps what it
+has done; free some space and import again to carry on. The same goes for
+**Cancel** and for a phone that is unplugged or locks itself partway through.
 
 **iPhone.** Set **Settings → Photos → Transfer to Mac or PC** to **Keep
 Originals**. On *Automatic* the phone converts photos to JPEG as it sends them.
